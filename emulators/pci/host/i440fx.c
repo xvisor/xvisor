@@ -107,91 +107,248 @@ typedef struct i440fx_dev_registers {
 } i440fx_dev_registers_t;
 
 struct i440fx_state {
+	/*
+	 * The host controller is embedded (and kept first) so that PCI
+	 * class callbacks, which only get the class pointer, can get
+	 * back to the chipset state with container_of().
+	 */
+	struct pci_host_controller ctrl;
+	struct pci_host_controller *controller;	/* == &ctrl */
 	struct vmm_mutex lock;
 	struct vmm_guest *guest;
 	struct vmm_devtree_node *node;
-	struct pci_host_controller *controller;
 	i440fx_dev_registers_t dev_regs;
 	struct vmm_notifier_block guest_aspace_client;
-	u32 conf_add;
-	u32 conf_data;
+	vmm_spinlock_t cfg_lock;	/* protects conf_add */
+	u32 conf_add;			/* CONFIG_ADDRESS (port 0xCF8) */
 };
 
+/* PCI configuration mechanism #1 (I/O ports 0xCF8 - 0xCFF) */
+#define I440FX_CONFIG_ADDRESS		0x0	/* port offset of 0xCF8 */
+#define I440FX_CONFIG_DATA		0x4	/* port offset of 0xCFC */
+#define I440FX_CONF_ENABLE		0x80000000UL
+#define I440FX_CONF_BUS(a)		(((a) >> 16) & 0xff)
+#define I440FX_CONF_DEV(a)		(((a) >> 11) & 0x1f)
+#define I440FX_CONF_FUNC(a)		(((a) >> 8) & 0x7)
+#define I440FX_CONF_REG(a)		((a) & 0xfc)
+
+static inline struct i440fx_state *class_to_i440fx(struct pci_class *class)
+{
+	return container_of(class, struct i440fx_state, ctrl.class);
+}
+
+/*
+ * Host bridge registers beyond the standard header (offset >= 0x40).
+ * Only the PAM registers, which control BIOS shadowing, have state.
+ * Guest RAM backs the whole BIOS area at all times so the PAM
+ * settings need no further action; everything else reads as zero.
+ * Called with one byte offset at a time and the class lock held.
+ */
 static u32 i440fx_config_read(struct pci_class *pci_class, u16 reg_offset)
 {
-	struct pci_host_controller *pcntrl = (struct pci_host_controller *)pci_class;
-	struct i440fx_state *s = container_of(&pcntrl, struct i440fx_state, controller);
+	struct i440fx_state *s = class_to_i440fx(pci_class);
 
-	switch(reg_offset) {
-		case I440FX_PMC_CS_PAM0 ... I440FX_PMC_CS_PAM6:
-		vmm_printf("[%s]: Read from PAM%d\n", __func__, (reg_offset-I440FX_PMC_CS_PAM0));
+	switch (reg_offset) {
+	case I440FX_PMC_CS_PAM0 ... I440FX_PMC_CS_PAM6:
 		return s->dev_regs.pam_regs[reg_offset - I440FX_PMC_CS_PAM0];
-
 	default:
-		vmm_printf("[%s]: Read from register %d is not supported\n", __func__, reg_offset);
-		return -1;
+		return 0;
 	}
-	return -1;
 }
 
-static int i440fx_config_write(struct pci_class *pci_class, u16 reg_offset, u32 data)
+static int i440fx_config_write(struct pci_class *pci_class, u16 reg_offset,
+			       u32 data)
 {
-#if 0 /* FIXME: populate this when i440fx is revisited. */
-	struct pci_host_controller *pcntrl = (struct pci_host_controller *)pci_class;
-	struct i440fx_state *s = container_of(&pcntrl, struct i440fx_state, controller);
+	struct i440fx_state *s = class_to_i440fx(pci_class);
 
-	switch(reg_offset) {
+	switch (reg_offset) {
+	case I440FX_PMC_CS_PAM0 ... I440FX_PMC_CS_PAM6:
+		s->dev_regs.pam_regs[reg_offset - I440FX_PMC_CS_PAM0] = data;
+		break;
+	default:
+		break;
 	}
-#endif
-	return VMM_OK;
-}
-
-static int i440fx_reg_write(struct i440fx_state *s, u32 addr,
-			    u32 src_mask, u32 val)
-{
-	s->conf_add = val;
 
 	return VMM_OK;
 }
 
-static int i440fx_reg_read(struct i440fx_state *s, u32 addr, u32 *dst, u32 size)
+/*
+ * Find the PCI function selected by CONFIG_ADDRESS. Only function 0 of
+ * each device exists; the host bridge is device 0 on bus 0.
+ */
+static struct pci_class *i440fx_conf_target(struct i440fx_state *s,
+					    u32 conf_add)
 {
-	u16 bus, dev, func, reg_offs;
 	struct pci_device *pdev;
+	u32 bus = I440FX_CONF_BUS(conf_add);
+	u32 dev = I440FX_CONF_DEV(conf_add);
 
-	/*
-	 * If guest is reading from command register,
-	 * then its probing if PCI is supported or not.
-	 */
-	if (!addr) {
-		*dst = s->conf_add;
+	if (!(conf_add & I440FX_CONF_ENABLE) || I440FX_CONF_FUNC(conf_add))
+		return NULL;
+
+	if (bus == 0 && dev == 0)
+		return &s->controller->class;
+
+	if (pci_emu_find_pci_device(s->controller, bus, dev, &pdev) != VMM_OK)
+		return NULL;
+
+	return &pdev->class;
+}
+
+/* Read one byte of a function's configuration space */
+static u8 i440fx_conf_read8(struct pci_class *class, u32 reg)
+{
+	u32 val;
+	irq_flags_t flags;
+
+	if (reg <= PCI_CONFIG_HEADER_END)
+		return pci_emu_config_space_read(class, reg, 1) & 0xff;
+
+	/* Device specific space; without a handler there is nothing here */
+	if (!class->config_read)
+		return 0;
+
+	vmm_spin_lock_irqsave(&class->lock, flags);
+	val = class->config_read(class, reg);
+	vmm_spin_unlock_irqrestore(&class->lock, flags);
+
+	return val & 0xff;
+}
+
+/*
+ * Is the header field at @reg writable? Identification fields, status
+ * (write-1-to-clear, nothing to clear here), BIST and the expansion ROM
+ * BAR (we never provide option ROMs, so it must read back as zero) are
+ * read-only. BARs are read-only as well: emulated devices sit at the
+ * fixed addresses given in the guest DT and can't be moved.
+ */
+static bool i440fx_header_writable(u32 reg)
+{
+	switch (reg) {
+	case PCI_CONFIG_COMMAND_REG_OFFS:
+	case PCI_CONFIG_CACHE_LINE_OFFS:
+	case PCI_CONFIG_LATENCY_TMR_OFFS:
+	case PCI_CONFIG_INT_LINE_OFFS:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+/*
+ * Write @size bytes at configuration offset @reg. The PCI core wants
+ * whole fields, so partial updates of a 16/32-bit field are merged with
+ * the current field value first.
+ */
+static void i440fx_conf_write(struct i440fx_state *s,
+			      struct pci_class *class, u32 reg, u32 size,
+			      u32 val)
+{
+	u32 field, fsize, cur, shift, mask, i;
+	irq_flags_t flags;
+
+	while (size) {
+		if (reg > PCI_CONFIG_HEADER_END) {
+			/* Device specific space, one byte at a time */
+			if (class->config_write) {
+				vmm_spin_lock_irqsave(&class->lock, flags);
+				class->config_write(class, reg, val & 0xff);
+				vmm_spin_unlock_irqrestore(&class->lock, flags);
+			}
+			reg++; size--; val >>= 8;
+			continue;
+		}
+
+		/* Find the header field containing this byte */
+		if (reg >= PCI_CONFIG_BAR0_OFFS &&
+		    reg < PCI_CONFIG_CAP_PTR_OFFS &&
+		    !(reg >= PCI_CONFIG_SUBSYS_VID &&
+		      reg < PCI_CONFIG_EROM_OFFS))
+			fsize = 4;		/* BARs, cardbus, ROM BAR */
+		else if (reg < PCI_CONFIG_REVISION_ID_OFFS ||
+			 (reg >= PCI_CONFIG_SUBSYS_VID &&
+			  reg < PCI_CONFIG_EROM_OFFS))
+			fsize = 2;		/* IDs, command, status */
+		else
+			fsize = 1;
+		field = reg & ~(fsize - 1);
+		shift = (reg - field) * 8;
+
+		/* How many bytes of this access fall in this field */
+		i = fsize - (reg - field);
+		if (i > size)
+			i = size;
+		mask = (i == 4) ? 0xffffffff : ((1U << (i * 8)) - 1);
+
+		if (i440fx_header_writable(field)) {
+			cur = pci_emu_config_space_read(class, field, fsize);
+			cur &= ~(mask << shift);
+			cur |= (val & mask) << shift;
+			pci_emu_config_space_write(class, field, cur);
+		}
+
+		reg += i; size -= i;
+		val = (i == 4) ? 0 : (val >> (i * 8));
+	}
+}
+
+static int i440fx_reg_write(struct i440fx_state *s, u32 addr, u32 size,
+			    u32 val)
+{
+	struct pci_class *class;
+	irq_flags_t flags;
+	u32 conf_add;
+
+	if (addr < I440FX_CONFIG_DATA) {
+		/* Only a dword write to 0xCF8 updates CONFIG_ADDRESS */
+		if (addr == I440FX_CONFIG_ADDRESS && size == 4) {
+			vmm_spin_lock_irqsave(&s->cfg_lock, flags);
+			s->conf_add = val & ~0x3UL;
+			vmm_spin_unlock_irqrestore(&s->cfg_lock, flags);
+		}
 		return VMM_OK;
 	}
 
-	if (s->conf_add & 0x80000000) {
-		bus = (s->conf_add >> 16) & 0xff;
-		dev = (s->conf_add >> 11) & 0x1f;
-		func = (s->conf_add >> 8) & 0x7;
-		reg_offs = (s->conf_add) & 0xfc;
+	vmm_spin_lock_irqsave(&s->cfg_lock, flags);
+	conf_add = s->conf_add;
+	class = i440fx_conf_target(s, conf_add);
+	if (class)
+		i440fx_conf_write(s, class, I440FX_CONF_REG(conf_add) +
+				  (addr - I440FX_CONFIG_DATA), size, val);
+	vmm_spin_unlock_irqrestore(&s->cfg_lock, flags);
 
-		/* if bus and dev are 0, its bound to PMC */
-		if (bus == 0 && dev == 0) {
-			/* PMC is not a multi-function device */
-			if (func) {
-				*dst = 0xFFFFFFFFUL;
-			} else {
-				*dst = pci_emu_config_space_read((struct pci_class *)s->controller,
-								 reg_offs, size);
-			}
-		} else {
-			if (pci_emu_find_pci_device(s->controller, bus, dev, &pdev) != VMM_OK) {
-				*dst = 0xffff;
-				return VMM_OK;
-			}
+	/* Writes to absent functions are dropped */
+	return VMM_OK;
+}
 
-			*dst = pci_emu_config_space_read((struct pci_class *)pdev, reg_offs, size);
-		}
+static int i440fx_reg_read(struct i440fx_state *s, u32 addr, u32 *dst,
+			   u32 size)
+{
+	struct pci_class *class;
+	irq_flags_t flags;
+	u32 conf_add, reg, i;
+
+	vmm_spin_lock_irqsave(&s->cfg_lock, flags);
+	conf_add = s->conf_add;
+	vmm_spin_unlock_irqrestore(&s->cfg_lock, flags);
+
+	if (addr < I440FX_CONFIG_DATA) {
+		*dst = (addr == I440FX_CONFIG_ADDRESS && size == 4) ?
+			conf_add : 0xffffffff;
+		return VMM_OK;
 	}
+
+	/* Absent functions read as all ones (master abort) */
+	class = i440fx_conf_target(s, conf_add);
+	if (!class) {
+		*dst = 0xffffffff;
+		return VMM_OK;
+	}
+
+	reg = I440FX_CONF_REG(conf_add) + (addr - I440FX_CONFIG_DATA);
+	*dst = 0;
+	for (i = 0; i < size; i++)
+		*dst |= (u32)i440fx_conf_read8(class, reg + i) << (i * 8);
 
 	return VMM_OK;
 }
@@ -242,21 +399,21 @@ static int i440fx_emulator_write8(struct vmm_emudev *edev,
 				   physical_addr_t offset,
 				   u8 src)
 {
-	return i440fx_reg_write(edev->priv, offset, 0xFFFFFF00, src);
+	return i440fx_reg_write(edev->priv, offset, 1, src);
 }
 
 static int i440fx_emulator_write16(struct vmm_emudev *edev,
 				    physical_addr_t offset,
 				    u16 src)
 {
-	return i440fx_reg_write(edev->priv, offset, 0xFFFF0000, src);
+	return i440fx_reg_write(edev->priv, offset, 2, src);
 }
 
 static int i440fx_emulator_write32(struct vmm_emudev *edev,
 				   physical_addr_t offset,
 				   u32 src)
 {
-	return i440fx_reg_write(edev->priv, offset, 0x00000000, src);
+	return i440fx_reg_write(edev->priv, offset, 4, src);
 }
 
 static int i440fx_guest_aspace_notification(struct vmm_notifier_block *nb,
@@ -317,12 +474,9 @@ static int i440fx_emulator_probe(struct vmm_guest *guest,
 	s->dev_regs.pam_regs[4] = 0x0;
 	s->dev_regs.pam_regs[5] = 0x33;
 	s->dev_regs.pam_regs[6] = 0x33; /* read/write enable to BIOS extension */
-	s->controller = vmm_zalloc(sizeof(struct pci_host_controller));
-	if (!s->controller) {
-		I440FX_LOG(LVL_ERR, "Failed to allocate pci host contoller for i440fx.\n");
-		goto _failed;
-	}
+	s->controller = &s->ctrl;
 	INIT_MUTEX(&s->lock);
+	INIT_SPIN_LOCK(&s->cfg_lock);
 	INIT_LIST_HEAD(&s->controller->head);
 	INIT_LIST_HEAD(&s->controller->attached_buses);
 
@@ -374,8 +528,8 @@ static int i440fx_emulator_probe(struct vmm_guest *guest,
 	goto _done;
 
  _failed:
-	if (s && s->controller) vmm_free(s->controller);
-	if (s) vmm_free(s);
+	if (s)
+		vmm_free(s);
 
  _done:
 	return rc;
