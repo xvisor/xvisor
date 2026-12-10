@@ -306,6 +306,27 @@ struct vmcs* create_vmcs(void)
 	return vmcs;
 }
 
+/*
+ * Base address of the host TSS, decoded from the 16-byte long mode
+ * system descriptor that the current TR selector points to in the GDT.
+ */
+static u64 vmx_host_tr_base(u64 gdt_base)
+{
+	u16 tr;
+	u32 *desc;
+	u64 base;
+
+	__asm__ __volatile__("str %0" : "=r"(tr));
+	desc = (u32 *)(unsigned long)(gdt_base + (tr & ~0x7));
+
+	base = ((desc[0] >> 16) & 0xffff) |		/* base 15:0 */
+	       ((u64)(desc[1] & 0xff) << 16) |		/* base 23:16 */
+	       ((u64)(desc[1] & 0xff000000)) |		/* base 31:24 */
+	       ((u64)desc[2] << 32);			/* base 63:32 */
+
+	return base;
+}
+
 static void vmcs_init_host_env(void)
 {
 	struct {
@@ -329,11 +350,18 @@ static void vmcs_init_host_env(void)
 
 	__vmwrite(HOST_FS_BASE, 0);
 	__vmwrite(HOST_GS_BASE, read_msr(MSR_GS_BASE));
-	__vmwrite(HOST_TR_BASE, 0);
 
 	/* GDT */
 	__asm__ __volatile__ ("sgdt (%0) \n" :: "a"(&xdt) : "memory");
 	__vmwrite(HOST_GDTR_BASE, xdt.base);
+
+	/*
+	 * VM exit loads TR with this base. It must be the real TSS: the
+	 * host IDT uses IST stacks, which the CPU finds through the TSS.
+	 * A wrong base makes the first IST interrupt after a VM exit
+	 * fault and escalate to a (host) triple fault.
+	 */
+	__vmwrite(HOST_TR_BASE, vmx_host_tr_base(xdt.base));
 
 	vmm_printf("GDT Base: %lx limt: %u\n", xdt.base, xdt.limit);
 	/* IDT */
