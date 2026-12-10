@@ -82,7 +82,8 @@ static s64 irq_time[16];
 #define PIC_DEASSERT_INT	0
 
 struct guest_pic_list {
-	vmm_spinlock_t lock;
+	vmm_spinlock_t lock;		/* protects pic_list */
+	vmm_spinlock_t state_lock;	/* protects state of all PICs */
 	struct dlist pic_list;
 };
 
@@ -133,49 +134,63 @@ static int pic_get_irq(i8259_state_t *s)
 	}
 }
 
-/* Update INT output. Must be called every time the output may have changed. */
+static void pic_set_irq(i8259_state_t *s, int irq, int level);
+
+/*
+ * Update INT output. Must be called every time the output may have
+ * changed. Called with the chip lock held.
+ *
+ * - Slave PIC: its INT output is wired to IRQ2 of the master. The line
+ *   follows the slave output level (both up and down) so that the
+ *   master sees a fresh edge for every new slave interrupt.
+ * - Master PIC: its INT output is the CPU INTR pin. When the vCPU
+ *   fetches interrupts itself (intr_pull), it polls i8259_intr_pending()
+ *   and performs the INTA cycle (i8259_intr_ack()) when it is ready to
+ *   take the interrupt, exactly like real hardware; all we do here is
+ *   wake it up if it is halted. Otherwise the interrupt is acknowledged
+ *   right away and pushed to the vCPU (or to the LAPIC we are wired to).
+ */
 static void pic_update_irq(i8259_state_t *s)
 {
-	int irq;
-	struct vmm_vcpu *vcpu = vmm_manager_guest_vcpu(s->guest, 0);
+	struct vmm_vcpu *vcpu;
+	i8259_state_t *master;
 	unsigned int level;
+	int irq;
 	u32 vec;
 
-	if (!vcpu)
-		return;
-
 	irq = pic_get_irq(s);
+
+	if (!s->master) {
+		master = arch_get_guest_master_pic(s->guest);
+		if (master)
+			pic_set_irq(master, s->parent_irq, irq >= 0);
+		return;
+	}
 
 	if (irq < 0)
 		return;
 
-	if (!s->master) {
-		level = SLAVE_IRQ_ENCODE(0, 0, 0, irq, 0);
-		I8259_LOG(VERBOSE, "[slave]: IRQ# %d Level# 0x%x\n",
-			  s->parent_irq, level);
-		vmm_devemu_emulate_irq(s->guest, s->parent_irq, level);
-	} else {
-		if (s->parent_irq == 256) {
-			vec = pic_read_irq(s);
-			if (vec < 32) {
-				vmm_printf("vectors not set by guest (%d)\n",
-					   vec);
-				return;
-			}
-			vmm_vcpu_irq_assert(vcpu, vec, 0);
-			I8259_LOG(VERBOSE, "[master] i8259 assert IRQ# %d\n",
-				  irq);
-		} else {
-			I8259_LOG(VERBOSE, "[master] i8259 assert IRQ# %d "
-				  "on LAPIC\n", irq);
-			/* we are slave to LAPIC. Send interrupt to it. */
-			level = SLAVE_IRQ_ENCODE(0, 0, 0, irq, 0);
-			vmm_devemu_emulate_irq(s->guest, s->parent_irq, level);
-		}
-
-	}
 	I8259_LOG(VERBOSE, "pic%d: imr=%x irr=%x padd=%d int=0x%x\n",
 		  s->master ? 0 : 1, s->imr, s->irr, s->priority_add, irq);
+
+	vcpu = vmm_manager_guest_vcpu(s->guest, 0);
+	if (!vcpu)
+		return;
+
+	if (s->intr_pull) {
+		vmm_vcpu_irq_wait_resume(vcpu);
+	} else if (s->parent_irq == 256) {
+		vec = pic_read_irq(s);
+		if (vec < 32) {
+			vmm_printf("vectors not set by guest (%d)\n", vec);
+			return;
+		}
+		vmm_vcpu_irq_assert(vcpu, vec, 0);
+	} else {
+		/* we are slave to LAPIC. Send interrupt to it. */
+		level = SLAVE_IRQ_ENCODE(0, 0, 0, irq, 0);
+		vmm_devemu_emulate_irq(s->guest, s->parent_irq, level);
+	}
 }
 
 /* set irq level. If an edge is detected, then the IRR is set to 1 */
@@ -309,6 +324,37 @@ int pic_read_irq(i8259_state_t *s)
 	return intno;
 }
 
+/*
+ * CPU side of the master PIC, registered with the arch code. These are
+ * called by the vCPU right before VM entry.
+ */
+static bool i8259_intr_pending(void *opaque)
+{
+	i8259_state_t *s = opaque;
+	irq_flags_t flags;
+	bool pending;
+
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
+	pending = (pic_get_irq(s) >= 0);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
+
+	return pending;
+}
+
+/* INTA cycle: returns the vector of the highest priority interrupt */
+static int i8259_intr_ack(void *opaque)
+{
+	i8259_state_t *s = opaque;
+	irq_flags_t flags;
+	int vector;
+
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
+	vector = pic_read_irq(s);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
+
+	return vector;
+}
+
 static void pic_init_reset(struct i8259_state *s)
 {
 	s->elcr = 0;
@@ -331,9 +377,12 @@ static void pic_init_reset(struct i8259_state *s)
 static int i8259_emulator_reset(struct vmm_emudev *edev)
 {
 	i8259_state_t *s = edev->priv;
+	irq_flags_t flags;
 
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
 	pic_init_reset(s);
 	pic_update_irq(s);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
 
 	return VMM_OK;
 }
@@ -464,6 +513,33 @@ static u64 pic_ioport_read(i8259_state_t *s, physical_addr_t addr, u32* dst)
 	return VMM_OK;
 }
 
+/* Port accessors: serialize with the vCPU INTA path and device IRQs */
+static int pic_locked_read(i8259_state_t *s, physical_addr_t offset,
+			   u32 *dst)
+{
+	irq_flags_t flags;
+	int rc;
+
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
+	rc = pic_ioport_read(s, offset, dst);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
+
+	return rc;
+}
+
+static int pic_locked_write(i8259_state_t *s, u32 offset, u32 mask,
+			    u32 val)
+{
+	irq_flags_t flags;
+	int rc;
+
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
+	rc = pic_ioport_write(s, offset, mask, val);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
+
+	return rc;
+}
+
 static int i8259_emulator_read8(struct vmm_emudev *edev,
 				physical_addr_t offset, 
 				u8 *dst)
@@ -471,7 +547,7 @@ static int i8259_emulator_read8(struct vmm_emudev *edev,
 	int rc;
 	u32 regval = 0x0;
 
-	rc = pic_ioport_read(edev->priv, offset, &regval);
+	rc = pic_locked_read(edev->priv, offset, &regval);
 	if (!rc) {
 		*dst = regval & 0xFF;
 	}
@@ -486,7 +562,7 @@ static int i8259_emulator_read16(struct vmm_emudev *edev,
 	int rc;
 	u32 regval = 0x0;
 
-	rc = pic_ioport_read(edev->priv, offset, &regval);
+	rc = pic_locked_read(edev->priv, offset, &regval);
 	if (!rc) {
 		*dst = regval & 0xFFFF;
 	}
@@ -498,28 +574,28 @@ static int i8259_emulator_read32(struct vmm_emudev *edev,
 				 physical_addr_t offset, 
 				 u32 *dst)
 {
-	return pic_ioport_read(edev->priv, offset, dst);
+	return pic_locked_read(edev->priv, offset, dst);
 }
 
 static int i8259_emulator_write8(struct vmm_emudev *edev,
 				 physical_addr_t offset, 
 				 u8 src)
 {
-	return pic_ioport_write(edev->priv, offset, 0xFFFFFF00, src);
+	return pic_locked_write(edev->priv, offset, 0xFFFFFF00, src);
 }
 
 static int i8259_emulator_write16(struct vmm_emudev *edev,
 				  physical_addr_t offset, 
 				  u16 src)
 {
-	return pic_ioport_write(edev->priv, offset, 0xFFFF0000, src);
+	return pic_locked_write(edev->priv, offset, 0xFFFF0000, src);
 }
 
 static int i8259_emulator_write32(struct vmm_emudev *edev,
 				  physical_addr_t offset, 
 				  u32 src)
 {
-	return pic_ioport_write(edev->priv, offset, 0x00000000, src);
+	return pic_locked_write(edev->priv, offset, 0x00000000, src);
 }
 
 #if 0
@@ -542,12 +618,12 @@ static void i8259_irq_handle(u32 irq, int cpu, int level, void *opaque)
 	irq_flags_t flags;
 	i8259_state_t *s = opaque;
 
-	vmm_spin_lock_irqsave(&s->lock, flags);
+	vmm_spin_lock_irqsave(s->chip_lock, flags);
 
 	/* Device IRQ numbers are global, PIC inputs are 0..7 */
 	pic_set_irq(s, irq - s->base_irq, level);
 
-	vmm_spin_unlock_irqrestore(&s->lock, flags);
+	vmm_spin_unlock_irqrestore(s->chip_lock, flags);
 }
 
 static struct vmm_devemu_irqchip i8259_irqchip = {
@@ -591,6 +667,7 @@ static int i8259_emulator_probe(struct vmm_guest *guest,
 		}
 
 		INIT_SPIN_LOCK(&plist->lock);
+		INIT_SPIN_LOCK(&plist->state_lock);
 		INIT_LIST_HEAD(&plist->pic_list);
 	}
 
@@ -625,6 +702,7 @@ static int i8259_emulator_probe(struct vmm_guest *guest,
 
 	s->guest = guest;
 	INIT_SPIN_LOCK(&s->lock);
+	s->chip_lock = &plist->state_lock;
 	INIT_LIST_HEAD(&s->head);
 
 	edev->priv = s;
@@ -635,8 +713,14 @@ static int i8259_emulator_probe(struct vmm_guest *guest,
 
 	arch_set_guest_pic_list(guest, (void *)plist);
 
-	if (s->master)
+	if (s->master) {
 		arch_set_guest_master_pic(guest, s);
+		/* Master INT output drives the vCPU INTR pin */
+		s->intr_pull = (arch_guest_set_intr_ctrl(guest, s,
+							 i8259_intr_pending,
+							 i8259_intr_ack)
+				== VMM_OK);
+	}
 
 	for (i = s->base_irq; i < (s->base_irq + s->num_irq); i++) {
 		vmm_devemu_register_irqchip(guest, i, &i8259_irqchip, s);

@@ -58,6 +58,18 @@ struct i8259_state {
 	u32 elcr_addr;
 	struct vmm_guest *guest;
 	vmm_spinlock_t lock;
+	/*
+	 * Lock shared by the master and slave PIC of a guest. The two
+	 * chips are cascaded (slave INT drives master IRQ2) so their
+	 * state must be updated atomically as a whole.
+	 */
+	vmm_spinlock_t *chip_lock;
+	/*
+	 * Master only: the vCPU fetches interrupts itself (INTA through
+	 * arch_guest_set_intr_ctrl() callbacks). Otherwise the PIC pushes
+	 * each interrupt to the vCPU as soon as it is raised.
+	 */
+	bool intr_pull;
 	u32 base_irq;
 	u32 num_irq;
 	u32 parent_irq;
@@ -65,8 +77,18 @@ struct i8259_state {
 };
 
 void arch_set_guest_master_pic(struct vmm_guest *guest, struct i8259_state *s);
+struct i8259_state *arch_get_guest_master_pic(struct vmm_guest *guest);
 void arch_set_guest_pic_list(struct vmm_guest *guest, void *pic_list);
 void *arch_get_guest_pic_list(struct vmm_guest *guest);
 int pic_read_irq(i8259_state_t *s);
+
+/*
+ * Connect an interrupt controller output to the guest vCPU INTR pin.
+ * Returns VMM_OK if the vCPU fetches interrupts itself through the
+ * callbacks, an error if the controller must push them instead.
+ */
+int arch_guest_set_intr_ctrl(struct vmm_guest *guest, void *opaque,
+			     bool (*pending)(void *opaque),
+			     int (*ack)(void *opaque));
 
 #endif /* !_I8259_INTERNAL_H */
