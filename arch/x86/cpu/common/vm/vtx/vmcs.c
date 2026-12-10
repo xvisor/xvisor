@@ -787,6 +787,7 @@ void vmx_set_vm_to_powerup_state(struct vcpu_hw_context *context)
 	/* CR0 = 0x60000010: CD, NW and ET set; protection and paging off */
 	context->vmx_cr0_shadow = X86_CR0_ET | X86_CR0_CD | X86_CR0_NW;
 	context->vmx_cr4_shadow = 0;
+	context->vmx_xcr0 = 1;		/* reset value: x87 state only */
 
 	__vmwrite(GUEST_CR0, vmx_guest_real_cr0(context->vmx_cr0_shadow));
 	__vmwrite(CR0_GUEST_HOST_MASK, VMX_CR0_HOST_OWNED);

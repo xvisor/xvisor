@@ -53,6 +53,45 @@ u64 vmx_cr4_fixed1;
 DEFINE_PER_CPU(physical_addr_t, vmxon_region_pa);
 DEFINE_PER_CPU(virtual_addr_t, vmxon_region);
 
+/* XSAVE state components we offer to guests */
+#define XSTATE_X87		(1ULL << 0)
+#define XSTATE_SSE		(1ULL << 1)
+#define XSTATE_AVX		(1ULL << 2)
+#define CPUID1_ECX_XSAVE	(1U << 26)
+
+u64 vmx_guest_xcr0_mask;
+
+/*
+ * Turn on XSAVE in the host (CR4.OSXSAVE) so that XCR0 can be switched
+ * to the guest's value. The hypervisor itself is built without FPU/SIMD
+ * code and never uses the extended state, so it does not care what
+ * XCR0 holds while it runs.
+ */
+static void vmx_enable_xsave(void)
+{
+	u32 a, b, c, d;
+
+	cpuid_count(1, 0, &a, &b, &c, &d);
+	if (!(c & CPUID1_ECX_XSAVE))
+		return;
+
+	write_cr4(read_cr4() | X86_CR4_OSXSAVE);
+
+	/* Supported state components; only offer the ones we know */
+	cpuid_count(0xd, 0, &a, &b, &c, &d);
+	vmx_guest_xcr0_mask = a & (XSTATE_X87 | XSTATE_SSE | XSTATE_AVX);
+}
+
+/*
+ * Load the vCPU's XCR0. XCR0 is not part of the VMCS guest state, and
+ * the guest may write it (via an XSETBV exit) to whatever it needs.
+ */
+static inline void vmx_load_guest_xcr0(struct vcpu_hw_context *context)
+{
+	if (vmx_guest_xcr0_mask && xgetbv(0) != context->vmx_xcr0)
+		xsetbv(0, context->vmx_xcr0);
+}
+
 /* VMM Setup */
 /* Intel IA-32 Manual 3B 27.5 p. 221 */
 static int enable_vmx (struct cpuinfo_x86 *cpuinfo)
@@ -185,6 +224,8 @@ static int enable_vmx (struct cpuinfo_x86 *cpuinfo)
 
 	this_cpu(vmxon_region) = (virtual_addr_t)vmx_on_region;
 	this_cpu(vmxon_region_pa) = vmx_on_region_pa;
+
+	vmx_enable_xsave();
 
 	return VMM_OK;
 
@@ -497,6 +538,7 @@ static void vmx_vcpu_run(struct vcpu_hw_context *context)
 	 * the VM exit.
 	 */
 	arch_cpu_irq_disable();
+	vmx_load_guest_xcr0(context);
 	vmx_inject_pending_interrupt(context);
 
 	if (likely(context->vmcs_state & VMCS_STATE_LAUNCHED)) {

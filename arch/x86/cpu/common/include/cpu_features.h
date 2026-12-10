@@ -412,6 +412,21 @@ static inline void cpuid_count(u32 leaf, u32 subleaf, u32 *a, u32 *b,
 		     : "0"(leaf), "2"(subleaf));
 }
 
+/* Extended control registers (XCRs); need CR4.OSXSAVE set */
+static inline u64 xgetbv(u32 index)
+{
+	u32 lo, hi;
+
+	asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(index));
+	return ((u64)hi << 32) | lo;
+}
+
+static inline void xsetbv(u32 index, u64 val)
+{
+	asm volatile("xsetbv" :: "c"(index), "a"((u32)val),
+		     "d"((u32)(val >> 32)) : "memory");
+}
+
 static inline u8 cpu_has_msr(void)
 {
 	u32 a, b, c, d;
