@@ -106,6 +106,9 @@ typedef struct i440fx_dev_registers {
 	u8 pam_regs[7];
 } i440fx_dev_registers_t;
 
+/* Max PCI functions (including the host bridge) behind the chipset */
+#define I440FX_MAX_FUNCS		32
+
 struct i440fx_state {
 	/*
 	 * The host controller is embedded (and kept first) so that PCI
@@ -119,8 +122,13 @@ struct i440fx_state {
 	struct vmm_devtree_node *node;
 	i440fx_dev_registers_t dev_regs;
 	struct vmm_notifier_block guest_aspace_client;
-	vmm_spinlock_t cfg_lock;	/* protects conf_add */
+	vmm_spinlock_t cfg_lock;	/* protects conf_add and bar_home */
 	u32 conf_add;			/* CONFIG_ADDRESS (port 0xCF8) */
+	struct i440fx_bar_home {
+		struct pci_class *class;
+		u32 bars[6];		/* home value incl. type bits */
+		u32 masks[6];		/* value read back when sizing */
+	} bar_home[I440FX_MAX_FUNCS];	/* see i440fx_func_home() */
 };
 
 /* PCI configuration mechanism #1 (I/O ports 0xCF8 - 0xCFF) */
@@ -223,8 +231,7 @@ static u8 i440fx_conf_read8(struct pci_class *class, u32 reg)
  * Is the header field at @reg writable? Identification fields, status
  * (write-1-to-clear, nothing to clear here), BIST and the expansion ROM
  * BAR (we never provide option ROMs, so it must read back as zero) are
- * read-only. BARs are read-only as well: emulated devices sit at the
- * fixed addresses given in the guest DT and can't be moved.
+ * read-only.
  */
 static bool i440fx_header_writable(u32 reg)
 {
@@ -235,8 +242,91 @@ static bool i440fx_header_writable(u32 reg)
 	case PCI_CONFIG_INT_LINE_OFFS:
 		return TRUE;
 	default:
-		return FALSE;
+		return (reg >= PCI_CONFIG_BAR0_OFFS &&
+			reg <= PCI_CONFIG_BAR5_OFFS);
 	}
+}
+
+/*
+ * Emulated devices live at the fixed addresses given in the guest DT;
+ * the PCI core cannot move them. So BARs are not relocatable: a write
+ * with all address bits set (BAR sizing) reads back the size mask as on
+ * real hardware, while any other write puts back the BAR's original
+ * ("home") value. Firmware and OSes re-read BARs after programming
+ * them, so they see where the device really is.
+ *
+ * The PCI core only stores the DT address in a BAR. On first access to
+ * a function we look up the guest region behind each BAR to learn its
+ * type (I/O or memory) and size, and make the BAR read like real
+ * hardware with the I/O space indicator bit set where needed.
+ */
+static struct i440fx_bar_home *i440fx_func_home(struct i440fx_state *s,
+						struct pci_class *class)
+{
+	struct i440fx_bar_home *h = NULL;
+	struct vmm_region *reg;
+	physical_size_t size;
+	u32 i, addr, type;
+
+	for (i = 0; i < I440FX_MAX_FUNCS; i++) {
+		if (s->bar_home[i].class == class || !s->bar_home[i].class) {
+			h = &s->bar_home[i];
+			break;
+		}
+	}
+	if (!h || h->class)
+		return h;	/* table full, or already set up */
+
+	h->class = class;
+	for (i = 0; i < 6; i++) {
+		addr = class->conf_header.bars[i];
+		h->bars[i] = h->masks[i] = 0;
+		if (!addr)
+			continue;	/* BAR not implemented */
+
+		type = 0x1;	/* I/O space */
+		reg = vmm_guest_find_region(s->guest, addr,
+					    VMM_REGION_VIRTUAL | VMM_REGION_IO,
+					    FALSE);
+		if (!reg) {
+			type = 0x0;	/* 32-bit memory space */
+			reg = vmm_guest_find_region(s->guest, addr,
+						    VMM_REGION_VIRTUAL |
+						    VMM_REGION_MEMORY, FALSE);
+		}
+		if (!reg)
+			continue;
+
+		/* BAR sizes are powers of two, at least 4 (I/O) or 16 */
+		size = type ? 4 : 16;
+		while (size < VMM_REGION_PHYS_SIZE(reg))
+			size <<= 1;
+
+		h->bars[i] = (addr & ~(type ? 0x3 : 0xf)) | type;
+		h->masks[i] = (u32)~(size - 1) | type;
+		pci_emu_config_space_write(class,
+					   PCI_CONFIG_BAR0_OFFS + i * 4,
+					   h->bars[i]);
+	}
+
+	return h;
+}
+
+/* Returns the value to store in a BAR the guest writes @val to. */
+static u32 i440fx_bar_value(struct i440fx_state *s, struct pci_class *class,
+			    u32 bar, u32 cur, u32 val)
+{
+	struct i440fx_bar_home *h = i440fx_func_home(s, class);
+	u32 addr_mask;
+
+	if (!h)
+		return cur;	/* table full: keep the BAR as it is */
+
+	addr_mask = (h->bars[bar] & 0x1) ? 0xfffffffc : 0xfffffff0;
+	if ((val & addr_mask) == addr_mask)
+		return h->masks[bar];	/* sizing */
+
+	return h->bars[bar];
 }
 
 /*
@@ -288,6 +378,13 @@ static void i440fx_conf_write(struct i440fx_state *s,
 			cur = pci_emu_config_space_read(class, field, fsize);
 			cur &= ~(mask << shift);
 			cur |= (val & mask) << shift;
+			if (field >= PCI_CONFIG_BAR0_OFFS &&
+			    field <= PCI_CONFIG_BAR5_OFFS)
+				cur = i440fx_bar_value(s, class,
+					(field - PCI_CONFIG_BAR0_OFFS) / 4,
+					pci_emu_config_space_read(class,
+								  field, 4),
+					cur);
 			pci_emu_config_space_write(class, field, cur);
 		}
 
@@ -348,6 +445,11 @@ static int i440fx_reg_read(struct i440fx_state *s, u32 addr, u32 *dst,
 		*dst = 0xffffffff;
 		return VMM_OK;
 	}
+
+	/* Make sure BARs carry their type bits before the first read */
+	vmm_spin_lock_irqsave(&s->cfg_lock, flags);
+	i440fx_func_home(s, class);
+	vmm_spin_unlock_irqrestore(&s->cfg_lock, flags);
 
 	reg = I440FX_CONF_REG(conf_add) + (addr - I440FX_CONFIG_DATA);
 	*dst = 0;
