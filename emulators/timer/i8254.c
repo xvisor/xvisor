@@ -507,7 +507,12 @@ static int i8254_emulator_write32(struct vmm_emudev *edev,
 
 static int i8254_emulator_remove(struct vmm_emudev *edev)
 {
-	struct pit_common_state_t *s = edev->priv;
+	pit_common_state_t *s = edev->priv;
+	int i;
+
+	/* A pending timer event would otherwise fire on freed memory */
+	for (i = 0; i < 3; i++)
+		vmm_timer_event_stop(&s->channels[i].irq_timer);
 
 	vmm_free(s);
 
