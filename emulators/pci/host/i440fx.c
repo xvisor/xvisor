@@ -132,6 +132,10 @@ struct i440fx_state {
 #define I440FX_CONF_FUNC(a)		(((a) >> 8) & 0x7)
 #define I440FX_CONF_REG(a)		((a) & 0xfc)
 
+/* QEMU's i440FX reports this subsystem; firmware uses it to detect QEMU */
+#define I440FX_SUBSYS_VENDOR_ID		0x1af4
+#define I440FX_SUBSYS_DEVICE_ID		0x1100
+
 static inline struct i440fx_state *class_to_i440fx(struct pci_class *class)
 {
 	return container_of(class, struct i440fx_state, ctrl.class);
@@ -487,6 +491,8 @@ static int i440fx_emulator_probe(struct vmm_guest *guest,
 	class->conf_header.device_id = PCI_DEVICE_ID_INTEL_82441;
 	class->conf_header.class = PCI_BASE_CLASS_BRIDGE;
 	class->conf_header.revision = 2;
+	class->conf_header.subsystem_vendor_id = I440FX_SUBSYS_VENDOR_ID;
+	class->conf_header.subsystem_device_id = I440FX_SUBSYS_DEVICE_ID;
 	class->config_read = i440fx_config_read;
 	class->config_write = i440fx_config_write;
 
