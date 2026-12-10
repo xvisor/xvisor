@@ -1,0 +1,267 @@
+/dts-v1/;
+
+/ {
+	model = "x86_64";
+	device_type = "guest";
+	guest_asid = <1>;
+
+	vcpu_template {
+		device_type = "vcpu";
+		compatible = "x86_64,generic";
+		start_pc = <0xfff0>;
+		poweroff;
+	};
+
+	aspace {
+		guest_irq_count = <256>;
+
+		/*
+		 * Conventional RAM: 0 to 640 KiB
+		 */
+		mem0 {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0x00000000>;
+			physical_size = <0xA0000>;
+			device_type = "alloced_ram";
+			align_order = <12>; /* 4K alignment */
+		};
+
+		/*
+		 * Legacy VGA window: 640 KiB to 768 KiB. There is no VGA
+		 * emulator yet, so back it with plain RAM: bootloaders that
+		 * write to the text buffer at 0xB8000 anyway just work.
+		 */
+		video0 {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0xA0000>;
+			physical_size = <0x20000>;
+			device_type = "alloced_ram";
+			align_order = <12>;
+		};
+
+		/* Expansion ROMs: 768 KiB to 896 KiB */
+		expansion_rom {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0xC0000>;
+			physical_size = <0x20000>;
+			device_type = "alloced_rom";
+			align_order = <12>;
+		};
+
+		/*
+		 * System BIOS: 896 KiB to 1 MiB. A 128 KiB firmware image
+		 * (e.g. SeaBIOS bios.bin) is loaded here by the guest
+		 * creation script. It is RAM backed so that the firmware can
+		 * shadow itself (PAM registers) like on real hardware.
+		 */
+		system_bios {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0xE0000>;
+			physical_size = <0x20000>; /* 128K */
+			device_type = "alloced_rom";
+			align_order = <12>;
+		};
+
+		/*
+		 * The chipset also decodes the BIOS just below 4 GiB. The
+		 * CPU starts executing at 0xFFFFFFF0 after reset, which
+		 * lands at offset 0x1FFF0 of the BIOS image. This is a
+		 * separate copy of the image (loaded by the guest creation
+		 * script too): firmware shadows itself into the low copy
+		 * and on reboot restores it from this pristine one.
+		 */
+		system_bios_high {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0xFFFE0000>;
+			physical_size = <0x20000>;
+			device_type = "alloced_rom";
+			align_order = <12>;
+		};
+
+		/*
+		 * High RAM: 1 MiB to 256 MiB. It is split at 2 MiB so that
+		 * the bulk of RAM can be 2 MiB aligned in host memory too,
+		 * which lets the hypervisor back it with 2 MiB EPT pages.
+		 */
+		mem1 {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0x00100000>;
+			physical_size = <0x00100000>; /* 1 MiB */
+			device_type = "alloced_ram";
+			align_order = <12>;
+		};
+
+		mem2 {
+			manifest_type = "real";
+			address_type = "memory";
+			guest_physical_addr = <0x00200000>;
+			physical_size = <0x0FE00000>; /* 254 MiB */
+			device_type = "alloced_ram";
+			align_order = <21>; /* 2 MiB */
+		};
+
+		/* COM1 Serial Port */
+		uart0 {
+			device_type = "serial";
+			compatible = "ns16550a";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x3f8>;
+			physical_size = <0x8>;
+			fifo_size = <64>;
+			interrupts = <4>;
+		};
+
+		/* COM2 Serial Port */
+		uart1 {
+			device_type = "serial";
+			compatible = "ns16550a";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x2f8>;
+			physical_size = <0x8>;
+			fifo_size = <64>;
+			interrupts = <3>;
+		};
+
+		/* PCI Host Controller */
+		i440fx0 {
+			device_type = "pci-host-controller";
+			compatible = "i440fx";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0xcf8>;
+			physical_size = <8>;
+			nr_buses = <1>;
+			bus_start_id = <0>;
+			no-child-probe;
+
+			pci_bus0 {
+				devices {
+					virtio-blk0 {
+						device_type = "virtio";
+						compatible = "virtio,pci";
+						manifest_type = "virtual";
+						address_type = "io";
+						/*
+						 * PCI device ID is 0x1000 + device_id:
+						 * 0x1001 is the legacy virtio-blk ID.
+						 */
+						device_id = <1>;
+
+						bars {
+							bar0@virtio-blk0 {
+								manifest_type = "virtual";
+								address_type = "io";
+								device_type = "virtio";
+								compatible = "virtio,pci,bar";
+								barnum = <0>;
+								virtio_type = <2>;
+								/*
+								 * BARs must be naturally aligned
+								 * and are not relocatable, so use
+								 * the address firmware would pick:
+								 * the PC's PCI I/O window at 0xC000.
+								 */
+								guest_physical_addr = <0xc000>;
+								physical_size = <0x100>;
+								blkdev = "hda1"; /* 2nd IDE disk of host = guest.disk */
+								interrupts = <11>;
+							};
+						};
+					};
+				};
+			};
+		};
+
+		/* RTC / CMOS */
+		mc146818@0 {
+			device_type = "rtc";
+			compatible = "motorola,mc146818";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x70>;
+			physical_size = <2>;
+			interrupts = <8>;
+		};
+
+		/* Programmable Interval Timer (PIT) */
+		i8254@0 {
+			device_type = "pit";
+			compatible = "i8253,i8254";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x40>;
+			physical_size = <4>;
+			interrupts = <0>;
+		};
+
+		/* Dual 8259 PICs */
+		i8259@0 {
+			device_type = "pic";
+			compatible = "i8259a";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x20>;
+			physical_size = <2>;
+			base_irq = <0>;
+			num_irq = <8>;
+			child_pic = <1>;
+			parent_irq = <256>;
+			master = <1>;
+		};
+
+		i8259@1 {
+			device_type = "pic";
+			compatible = "i8259a";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0xa0>;
+			physical_size = <2>;
+			base_irq = <8>;
+			num_irq = <8>;
+			child_pic = <1>;
+			parent_irq = <2>;
+		};
+
+		/* HPET */
+		hpet {
+			device_type = "hpet";
+			compatible = "hpet";
+			manifest_type = "virtual";
+			address_type = "memory";
+			guest_physical_addr = <0xfed00000>;
+			physical_size = <0x1000>;
+			id = <0>;
+			num_timers = <2>;
+		};
+
+		/* PS/2 Keyboard & Mouse */
+		ps2devices@0 {
+			device_type = "input";
+			compatible = "i8042,keyboard,mouse";
+			manifest_type = "virtual";
+			address_type = "io";
+			/* 0x60 data, 0x64 status/cmd; 0x61 goes to the PIT */
+			guest_physical_addr = <0x60>;
+			physical_size = <5>;
+			interrupts = <1 12>;
+		};
+
+		/* QEMU Firmware Configuration */
+		fw_cfg@0 {
+			device_type = "misc";
+			compatible = "fwcfg";
+			manifest_type = "virtual";
+			address_type = "io";
+			guest_physical_addr = <0x0510>;
+			physical_size = <0x2>;
+		};
+	};
+};
