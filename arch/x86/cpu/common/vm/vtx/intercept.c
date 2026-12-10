@@ -1070,6 +1070,13 @@ static int vmx_handle_vmexit(struct vcpu_hw_context *context, u32 exit_reason)
 		 */
 		return VMM_OK;
 
+	case EXIT_REASON_PENDING_VIRT_INTR:
+		/*
+		 * Interrupt window opened. The interrupt itself is injected
+		 * by the entry path, nothing to do here.
+		 */
+		return VMM_OK;
+
 	case EXIT_REASON_TRIPLE_FAULT:
 		vmm_printf("%s: triple fault\n", context->assoc_vcpu->name);
 		return VMM_EFAIL;
