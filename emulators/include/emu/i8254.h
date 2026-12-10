@@ -32,6 +32,9 @@
 #include <vmm_types.h>
 #include <vmm_manager.h>
 #include <vmm_error.h>
+#include <vmm_timer.h>
+#include <vmm_spinlocks.h>
+#include <libs/list.h>
 
 #define PIT_FREQ 1193182
 
@@ -67,9 +70,15 @@ typedef struct pit_channel_state {
 
 typedef struct pit_common_state {
 	pit_channel_state_t channels[3];
+	struct dlist head;		/* in the list of all PITs */
+	struct vmm_guest *guest;
+	vmm_spinlock_t port61_lock;
+	u8 port61;			/* port 0x61 writable bits */
 } pit_common_state_t;
 
 int pit_get_out(pit_channel_state_t *s, s64 current_time);
+int i8254_port61_read(struct vmm_guest *guest, u8 *val);
+int i8254_port61_write(struct vmm_guest *guest, u8 val);
 s64 pit_get_next_transition_time(pit_channel_state_t *s, s64 current_time);
 void pit_get_channel_info_common(pit_common_state_t *s, pit_channel_state_t *sc,
                                  pit_channel_info_t *info);
