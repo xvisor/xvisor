@@ -544,7 +544,8 @@ static void i8259_irq_handle(u32 irq, int cpu, int level, void *opaque)
 
 	vmm_spin_lock_irqsave(&s->lock, flags);
 
-	pic_set_irq(s, irq, level);
+	/* Device IRQ numbers are global, PIC inputs are 0..7 */
+	pic_set_irq(s, irq - s->base_irq, level);
 
 	vmm_spin_unlock_irqrestore(&s->lock, flags);
 }
