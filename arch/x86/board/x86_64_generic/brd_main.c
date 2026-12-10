@@ -28,12 +28,17 @@
 #include <vmm_host_ram.h>
 #include <vmm_platform.h>
 #include <vmm_stdio.h>
+#include <arch_cpu_irq.h>
 #include <multiboot.h>
 #include <libs/vtemu.h>
 #include <libs/bitops.h>
 #include <arch_board.h>
 
 #include <timers/timer.h>
+
+#ifdef CONFIG_ACPI
+#include <acpi.h>
+#endif
 
 #ifdef CONFIG_PCI
 extern int __init pci_arch_init(void);
@@ -74,9 +79,20 @@ static int generic_reset(void)
 	return VMM_EFAIL;
 }
 
+/*
+ * A PC powers off by entering the ACPI S5 sleep state. The registers
+ * and values to use come from the firmware's ACPI tables, which were
+ * parsed at boot (see acpi_parse_fadt()).
+ */
 static int generic_shutdown(void)
 {
-	return VMM_EFAIL;
+#ifdef CONFIG_ACPI
+	arch_cpu_irq_disable();
+
+	return acpi_poweroff();
+#else
+	return VMM_ENOTAVAIL;
+#endif
 }
 
 static int __init boot_module_initrd(physical_addr_t start, physical_addr_t end)

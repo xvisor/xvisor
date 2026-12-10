@@ -58,6 +58,8 @@ extern struct acpi_search_area acpi_areas[];
 #define RSDT_SIGNATURE		"RSDT"
 #define HPET_SIGNATURE		"HPET"
 #define APIC_SIGNATURE		"APIC"
+#define FADT_SIGNATURE		"FACP"
+#define DSDT_SIGNATURE		"DSDT"
 
 #define NR_HPET_TIMER_BLOCKS	8
 
@@ -163,6 +165,61 @@ struct acpi_hpet {
 	struct acpi_timer_blocks tmr_blks[NR_HPET_TIMER_BLOCKS];
 } __packed;
 
+/* Generic address structure (ACPI 6.x, 5.2.3.2) */
+#define ACPI_GAS_SPACE_SYSTEM_IO	1
+
+struct acpi_gas {
+	u8	space_id;
+	u8	bit_width;
+	u8	bit_offset;
+	u8	access_size;
+	u64	address;
+} __packed;
+
+/*
+ * Fixed ACPI Description Table (FADT, signature "FACP"). Only the part
+ * needed to find the PM1 control registers and the DSDT is described;
+ * the offsets in the comments are from the start of the table. Fields
+ * past the 32-bit ones (x_*) only exist if the table is long enough.
+ */
+struct acpi_fadt {
+	struct acpi_sdt_hdr hdr;
+	u32	firmware_ctrl;		/* 36 */
+	u32	dsdt;			/* 40 */
+	u8	reserved0;		/* 44 */
+	u8	pm_profile;		/* 45 */
+	u16	sci_int;		/* 46 */
+	u32	smi_cmd;		/* 48 */
+	u8	acpi_enable;		/* 52 */
+	u8	acpi_disable;		/* 53 */
+	u8	s4bios_req;		/* 54 */
+	u8	pstate_cnt;		/* 55 */
+	u32	pm1a_evt_blk;		/* 56 */
+	u32	pm1b_evt_blk;		/* 60 */
+	u32	pm1a_cnt_blk;		/* 64 */
+	u32	pm1b_cnt_blk;		/* 68 */
+	u8	unused[60];		/* 72: up to the 64-bit fields */
+	u64	x_firmware_ctrl;	/* 132 */
+	u64	x_dsdt;			/* 140 */
+	struct acpi_gas x_pm1a_evt_blk;	/* 148 */
+	struct acpi_gas x_pm1b_evt_blk;	/* 160 */
+	struct acpi_gas x_pm1a_cnt_blk;	/* 172 */
+	struct acpi_gas x_pm1b_cnt_blk;	/* 184 */
+} __packed;
+
+/* PM1 control register bits */
+#define ACPI_PM1_CNT_SCI_EN		(1 << 0)
+#define ACPI_PM1_CNT_SLP_TYP_SHIFT	10
+#define ACPI_PM1_CNT_SLP_TYP_MASK	(0x7 << ACPI_PM1_CNT_SLP_TYP_SHIFT)
+#define ACPI_PM1_CNT_SLP_EN		(1 << 13)
+
 int acpi_init(void);
+
+/*
+ * Put the machine in the S5 (soft off) state. Only returns, with an
+ * error, if the ACPI tables didn't describe how to do it or if the
+ * machine is still running afterwards.
+ */
+int acpi_poweroff(void);
 
 #endif /* __ACPI_H__ */
