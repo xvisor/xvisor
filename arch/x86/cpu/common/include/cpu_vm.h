@@ -146,6 +146,9 @@ struct vcpu_hw_context {
 	struct vmx_msr_entry	*msr_area;
 	physical_addr_t		msr_area_pa;
 
+	/* Line buffer for guest writes to the debug console port (0x402) */
+	char dbgcon_buf[128];
+	int dbgcon_len;
 
 	unsigned int		host_msr_count;
 	struct vmx_msr_entry	*host_msr_area;
