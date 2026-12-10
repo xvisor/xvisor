@@ -717,6 +717,34 @@ static int vmx_handle_wrmsr(struct vcpu_hw_context *context)
  * ---------------------------------------------------------------------
  */
 
+/* Bochs/QEMU debug console port. SeaBIOS logs here by default. */
+#define DEBUGCON_PORT		0x402
+#define DEBUGCON_READBACK	0xe9	/* value read back from the port */
+
+/*
+ * Emit one character written to the debug console port. Characters are
+ * collected into lines so that the output isn't interleaved with the
+ * hypervisor's own messages in the middle of a line.
+ */
+static void vmx_debugcon_putc(struct vcpu_hw_context *context, char ch)
+{
+	if (ch == '\r')
+		return;
+
+	if (ch != '\n' &&
+	    context->dbgcon_len < (int)sizeof(context->dbgcon_buf) - 1) {
+		context->dbgcon_buf[context->dbgcon_len++] = ch;
+		return;
+	}
+
+	context->dbgcon_buf[context->dbgcon_len] = '\0';
+	vmm_printf("[%s/debugcon] %s\n", context->assoc_vcpu->guest->name,
+		   context->dbgcon_buf);
+	context->dbgcon_len = 0;
+	if (ch != '\n')
+		context->dbgcon_buf[context->dbgcon_len++] = ch;
+}
+
 /*
  * Is there an emulated device behind this I/O port? The device
  * emulation core halts the vCPU when asked to emulate an access nobody
@@ -741,6 +769,13 @@ static u32 vmx_port_read(struct vcpu_hw_context *context, u32 port,
 {
 	u32 val = 0;
 
+	/*
+	 * QEMU's debugcon reads back 0xe9. Firmware (SeaBIOS) checks this
+	 * to decide whether to emit its debug log on the port.
+	 */
+	if (port == DEBUGCON_PORT && !vmx_port_has_device(context, port))
+		return DEBUGCON_READBACK;
+
 	if (!vmx_port_has_device(context, port) ||
 	    vmm_devemu_emulate_ioread(context->assoc_vcpu, port, &val, size,
 				      VMM_DEVEMU_NATIVE_ENDIAN) != VMM_OK)
@@ -752,10 +787,15 @@ static u32 vmx_port_read(struct vcpu_hw_context *context, u32 port,
 static void vmx_port_write(struct vcpu_hw_context *context, u32 port,
 			   u32 size, u32 val)
 {
-	/* Writes to absent devices are dropped */
-	if (vmx_port_has_device(context, port))
+	if (vmx_port_has_device(context, port)) {
 		vmm_devemu_emulate_iowrite(context->assoc_vcpu, port, &val,
 					   size, VMM_DEVEMU_NATIVE_ENDIAN);
+		return;
+	}
+
+	if (port == DEBUGCON_PORT)
+		vmx_debugcon_putc(context, (char)val);
+	/* POST codes and writes to absent devices are dropped */
 }
 
 /*
