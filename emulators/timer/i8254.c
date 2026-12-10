@@ -542,6 +542,14 @@ static int i8254_emulator_probe(struct vmm_guest *guest,
 	s->channels[1].guest = guest;
 	s->channels[2].guest = guest;
 
+	/*
+	 * Only channel 0 is wired to an interrupt (IRQ0). Channel 1 was
+	 * DRAM refresh and channel 2 drives the speaker; its output is
+	 * only visible through port 0x61.
+	 */
+	s->channels[1].irq_disabled = 1;
+	s->channels[2].irq_disabled = 1;
+
 	edev->priv = s;
 
 	goto i8254_emulator_probe_done;
