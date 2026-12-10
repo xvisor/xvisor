@@ -191,7 +191,17 @@ static int enable_vmx (struct cpuinfo_x86 *cpuinfo)
 	return ret;
 }
 
-static int __vmcs_run(struct vcpu_hw_context *context, bool resume)
+/*
+ * __vmcs_run - enter the guest and come back on VM exit
+ * @resume: 0 for VMLAUNCH (first entry of a clear VMCS), 1 for VMRESUME
+ *
+ * NOTE: @resume is compared with a 32-bit cmpl inside the asm below, so
+ * it must be a 32-bit quantity (a bool would leave the upper three
+ * bytes of the memory operand undefined). The failure paths store an
+ * error code with movl into context->instruction_error, a u32 that is
+ * immediately followed by the 'sign' canary.
+ */
+static int __vmcs_run(struct vcpu_hw_context *context, u32 resume)
 {
 	context->instruction_error = 0;
 	if (context->sign != 0xdeadbeef) {
@@ -257,7 +267,7 @@ static int __vmcs_run(struct vcpu_hw_context *context, bool resume)
 			       */
 			     "ud2\n\t"
 			     ".section .fixup,\"ax\"\n"
-			     "2:movq $3, (%[context]) ; jmp 7f\n" /* Return -3 if #UD or #GF */
+			     "2:movl $3, (%[context]) ; jmp 7f\n" /* Return -3 if #UD or #GF */
 			     ".previous\n"
 			     ".section __ex_table,\"a\"\n"
 			     "   "__FIXUP_ALIGN"\n"
@@ -272,14 +282,14 @@ static int __vmcs_run(struct vcpu_hw_context *context, bool resume)
 			       */
 			     "ud2\n\t"
 			     ".section .fixup,\"ax\"\n"
-			     "4:movq $4, (%[context]) ; jmp 7f\n" /* Return -4 if #UD or #GF */
+			     "4:movl $4, (%[context]) ; jmp 7f\n" /* Return -4 if #UD or #GF */
 			     ".previous\n"
 			     ".section __ex_table,\"a\"\n"
 			     "   "__FIXUP_ALIGN"\n"
 			     "   "__FIXUP_WORD" 3b,4b\n"
 			     ".previous\n"
-			     "8: movq $8, (%[context]); jmp 10f\n" /* vmwrite failure */
-			     "9: movq $9, (%[context]); jmp 11f\n" /* rsp vmwrite fail */
+			     "8: movl $8, (%[context]); jmp 10f\n" /* vmwrite failure */
+			     "9: movl $9, (%[context]); jmp 11f\n" /* rsp vmwrite fail */
 			     /* We shall come here only on successful VMEXIT */
 			     "vmx_return: \n\t"
 			     /*
@@ -332,7 +342,7 @@ static int __vmcs_run(struct vcpu_hw_context *context, bool resume)
 			     "popq %%rdi\n\t"
 			     "popq %%rbp\n\t"
 			     "popfq\n\t"
-			     "movq $1, (%[context])\n\t" /* -1 valid failure */
+			     "movl $1, (%[context])\n\t" /* -1 valid failure */
 			     "jmp 7f\n\t"
 			     "6:popq %%rcx\n\t"
 			     "popq %%r15\n\t"
@@ -347,7 +357,7 @@ static int __vmcs_run(struct vcpu_hw_context *context, bool resume)
 			     "popq %%rdi\n\t"
 			     "popq %%rbp\n\t"
 			     "popfq\n\t"
-			     "movq $2, (%[context])\n\t" /* -2 invalid failure */
+			     "movl $2, (%[context])\n\t" /* -2 invalid failure */
 			     "jmp 7f\n\t"
 			     "11:popq %%rcx\n\t"
 			     "popq %%r15\n\t"
@@ -422,10 +432,10 @@ static void vmx_vcpu_run(struct vcpu_hw_context *context)
 	}
 
 	if (likely(context->vmcs_state & VMCS_STATE_LAUNCHED)) {
-		rc = __vmcs_run(context, true);
+		rc = __vmcs_run(context, 1);
 	} else {
 		context->vmcs_state |= VMCS_STATE_LAUNCHED;
-		rc = __vmcs_run(context, false);
+		rc = __vmcs_run(context, 0);
 	}
 
 	BUG_ON(rc != VMM_OK);
