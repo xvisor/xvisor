@@ -492,10 +492,10 @@ int setup_ept(struct vcpu_hw_context *context)
 
 	context->n_cr3 = pml4;
 
-	/* Mark the reset vector as no r/w/e so that guest faults at first execution.
-	 * This is required because the bios hasn't been mapped into guest. Only when
-	 * it will fault at reset, we will map the bios on the fly. */
-	ept_create_pte_map(context, 0xF000ULL, 0, PAGE_SIZE, 0);
-
+	/*
+	 * The EPT starts empty. Guest RAM/ROM is mapped lazily from the
+	 * EPT violation handler and device regions are never mapped so
+	 * that every access to them traps for emulation.
+	 */
 	return VMM_OK;
 }

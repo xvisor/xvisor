@@ -341,6 +341,16 @@ extern void vmx_save_host_state(struct vcpu_hw_context *context);
 extern void vmx_set_vm_to_powerup_state(struct vcpu_hw_context *context);
 void vmcs_dump(struct vcpu_hw_context *context);
 
+/* Guest MSRs held in the VM-entry load / VM-exit store MSR area */
+extern int vmx_read_guest_msr(struct vcpu_hw_context *context, u32 msr,
+			      u64 *val);
+extern int vmx_write_guest_msr(struct vcpu_hw_context *context, u32 msr,
+			       u64 val);
+
+/* Convert a guest visible CR0/CR4 into the value loaded in hardware */
+extern u64 vmx_guest_real_cr0(u64 guest_cr0);
+extern u64 vmx_guest_real_cr4(u64 guest_cr4);
+
 extern void vmx_asm_vmexit_handler(void);
 extern void vmx_asm_vmentry(void);
 

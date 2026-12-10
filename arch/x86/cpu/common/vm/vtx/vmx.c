@@ -488,9 +488,6 @@ int intel_setup_vm_control(struct vcpu_hw_context *context)
 	context->vcpu_run = vmx_vcpu_run;
 	context->vcpu_exit = vmx_vcpu_exit;
 
-	/* Monitor the coreboot's debug port output */
-	enable_ioport_intercept(context, 0x80);
-
 #ifdef CONFIG_ENABLE_VTX_GUEST_CONFIG_AUDIT
 	audit_vmcs(0, vmcs_revision_id, this_cpu(vmxon_region_pa));
 #endif

@@ -398,6 +398,20 @@ static inline void cpuid(int code, u32 *a, u32 *b, u32 *c, u32* d)
 		:"0"(code));
 }
 
+/*
+ * cpuid_count - execute CPUID for a leaf/subleaf pair
+ *
+ * Several leaves (4, 7, 0xb, 0xd, ...) are indexed by ECX as well.
+ * Plain cpuid() leaves ECX undefined, so use this for those leaves.
+ */
+static inline void cpuid_count(u32 leaf, u32 subleaf, u32 *a, u32 *b,
+			       u32 *c, u32 *d)
+{
+	asm volatile("cpuid\n\t"
+		     : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+		     : "0"(leaf), "2"(subleaf));
+}
+
 static inline u8 cpu_has_msr(void)
 {
 	u32 a, b, c, d;
