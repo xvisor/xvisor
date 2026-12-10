@@ -156,7 +156,6 @@ typedef struct i8042_emu_state {
 	u32 irq_kbd;
 	u32 irq_mouse;
 	u32 *a20_out;
-	physical_addr_t mask;
 	vmm_spinlock_t lock;
 } i8042_emu_state_t;
 
@@ -388,33 +387,54 @@ static void kbd_write_data(void *opaque, physical_addr_t addr,
 	s->write_cmd = 0;
 }
 
-/* Memory mapped interface */
-static u32 kbd_mm_readb (i8042_emu_state_t *s, physical_addr_t addr)
+/*
+ * The emulated region spans I/O ports 0x60-0x64:
+ *   0x60 (offset 0): data
+ *   0x64 (offset 4): status (read) / command (write)
+ * Anything else in between reads as an empty bus.
+ */
+#define I8042_DATA_OFFS		0
+#define I8042_CMD_OFFS		4
+
+static u32 i8042_readb(i8042_emu_state_t *s, physical_addr_t addr)
 {
-	if (addr & s->mask)
-		return kbd_read_status(s, 0, 1) & 0xff;
-	else
+	u8 val = 0xff;
+
+	switch (addr) {
+	case I8042_DATA_OFFS:
 		return kbd_read_data(s, 0, 1) & 0xff;
+	case I8042_CMD_OFFS:
+		return kbd_read_status(s, 0, 1) & 0xff;
+	default:
+		return val;
+	}
 }
 
-static void kbd_mm_writeb (i8042_emu_state_t *s, physical_addr_t addr, u32 value)
+static void i8042_writeb(i8042_emu_state_t *s, physical_addr_t addr,
+			 u32 value)
 {
-	if (addr & s->mask)
-		kbd_write_command(s, 0, value & 0xff, 1);
-	else
+	switch (addr) {
+	case I8042_DATA_OFFS:
 		kbd_write_data(s, 0, value & 0xff, 1);
+		break;
+	case I8042_CMD_OFFS:
+		kbd_write_command(s, 0, value & 0xff, 1);
+		break;
+	default:
+		break;
+	}
 }
 
 static int i8042_reg_read(i8042_emu_state_t *s, u32 offset, u32 *dst)
 {
-	*dst = kbd_mm_readb(s, offset);
+	*dst = i8042_readb(s, offset);
 	return VMM_OK;
 }
 
 static int i8042_reg_write(i8042_emu_state_t *s, u32 offset,
 			   u32 src_mask, u32 val)
 {
-	kbd_mm_writeb(s, offset, val);
+	i8042_writeb(s, offset, val);
 	return VMM_OK;
 }
 
