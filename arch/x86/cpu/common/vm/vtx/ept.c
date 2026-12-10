@@ -365,14 +365,21 @@ int ept_create_pte_map(struct vcpu_hw_context *context,
 	/* not a 2MB page, is caller trying to create a 2MB page? */
 	if (pg_size == EPT_PAGE_SIZE_2M) {
 		X86_DEBUG_LOG(ept, LVL_DEBUG, "Ask is to create 2MB page\n");
-		pdpte->val = 0;
-		pdpte->val &= EPT_PROT_MASK;
-		pdpte->val |= pg_prot;
-		pdpte->pe.phys = EPT_PHYS_2MB_PFN(hphys);
-		pdpte->pe.mt = 6; /* write-back memory type */
-		pdpte->pe.ign_pat = 1; /* ignore PAT type */
-		pdpte->pe.is_page = 1;
-		X86_DEBUG_LOG(ept, LVL_DEBUG, "New 2MB page. PDE Value: 0x%"PRIx64" at index: %d.\n", pdpte->val, pd_index);
+		/*
+		 * A 2MB mapping lives in the page directory entry itself
+		 * (bit 7 set). Refuse to silently drop an existing page
+		 * table hanging off this PDE.
+		 */
+		if (e_pg_prot) {
+			rc = VMM_EBUSY;
+			goto _done;
+		}
+		pde->val = 0;
+		pde->val |= pg_prot;
+		pde->pe.phys = EPT_PHYS_2MB_PFN(hphys);
+		pde->pe.mt = 6; /* write-back memory type */
+		pde->pe.is_page = 1;
+		X86_DEBUG_LOG(ept, LVL_DEBUG, "New 2MB page. PDE Value: 0x%"PRIx64" at index: %d.\n", pde->val, pd_index);
 		rc = VMM_OK;
 		goto _invalidate_ept;
 	} else {
