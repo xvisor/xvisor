@@ -87,9 +87,19 @@ int arch_guest_add_region(struct vmm_guest *guest, struct vmm_region *region)
 		   && (region->flags & VMM_REGION_REAL)
 		   && (region->flags & VMM_REGION_ISRAM)) {
 		struct x86_guest_priv *priv = x86_guest_priv(guest);
+		physical_addr_t end = VMM_REGION_GPHYS_END(region);
 
 		/* += ? Multiple memory regions may be */
 		priv->tot_ram_sz += region->phys_size;
+
+		/*
+		 * Firmware learns the amount of RAM from the CMOS. It
+		 * assumes RAM is contiguous from 1MiB, so what matters is
+		 * where the RAM above 1MiB (and below 4GiB) ends.
+		 */
+		if (VMM_REGION_GPHYS_START(region) >= 0x100000ULL &&
+		    end <= 0x100000000ULL && end > priv->ram_end_above_1m)
+			priv->ram_end_above_1m = end;
 	}
 
 	return VMM_OK;
@@ -138,9 +148,9 @@ static void guest_cmos_init(struct vmm_guest *guest)
 	s->rtc_cmos_write(s, RTC_REG_BASE_MEM_LO, val);
 	s->rtc_cmos_write(s, RTC_REG_BASE_MEM_HI, val >> 8);
 
-	/* extended memory (next 64MiB) */
-	if (priv->tot_ram_sz > 1024 * 1024) {
-		val = (priv->tot_ram_sz - 1024 * 1024) / 1024;
+	/* extended memory (next 64MiB) in KiB, i.e. RAM above 1MiB */
+	if (priv->ram_end_above_1m > 1024 * 1024) {
+		val = (priv->ram_end_above_1m - 1024 * 1024) / 1024;
 	} else {
 		val = 0;
 	}
@@ -151,9 +161,9 @@ static void guest_cmos_init(struct vmm_guest *guest)
 	s->rtc_cmos_write(s, RTC_REG_EXT_MEM_LO_COPY, val);
 	s->rtc_cmos_write(s, RTC_REG_EXT_MEM_HI_COPY, val >> 8);
 
-	/* memory between 16MiB and 4GiB */
-	if (priv->tot_ram_sz > 16 * 1024 * 1024) {
-		val = (priv->tot_ram_sz - 16 * 1024 * 1024) / 65536;
+	/* memory between 16MiB and 4GiB in 64KiB units */
+	if (priv->ram_end_above_1m > 16 * 1024 * 1024) {
+		val = (priv->ram_end_above_1m - 16 * 1024 * 1024) / 65536;
 	} else {
 		val = 0;
 	}

@@ -54,6 +54,8 @@ struct x86_guest_priv {
 	struct cmos_rtc_state *rtc_cmos;
 	struct i8259_state *master_pic;
 	u64 tot_ram_sz;
+	/**< End of guest RAM that lies above 1MiB (for CMOS memory size) */
+	physical_addr_t ram_end_above_1m;
 };
 
 /*!def x86_guest_priv(guest) is to access guest private information */
