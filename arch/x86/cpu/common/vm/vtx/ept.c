@@ -478,9 +478,11 @@ int setup_ept(struct vcpu_hw_context *context)
 	memset((void *)pml4, 0, PAGE_SIZE);
 
 	eptp->val = 0;
-	eptp->bits.mt = (vmx_ept_vpid_cap & (0x01UL << 8) ? 0 /* UC */
-		 : (vmx_ept_vpid_cap & (0x1UL << 14)) ? 6 /* WB */
-		 : 6);
+	/*
+	 * Memory type used by the processor to access the EPT paging
+	 * structures themselves. Prefer write-back when supported.
+	 */
+	eptp->bits.mt = (vmx_ept_vpid_cap & VMX_EPT_MEMORY_TYPE_WB) ? 6 : 0;
 
 	eptp->bits.pgwl = 3; /* 4 page levels */
 	eptp->bits.en_ad = 0;
