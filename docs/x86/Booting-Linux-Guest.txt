@@ -1,0 +1,229 @@
+		Booting a Linux guest on Xvisor x86_64 (Intel VT-x)
+		===================================================
+
+This document describes how to boot an unmodified PC software stack in an
+Xvisor guest:
+
+	SeaBIOS  ->  Limine (from a virtio disk)  ->  Linux  ->  initramfs
+
+Everything runs on QEMU/KVM with nested VT-x, so no spare machine is
+needed. The guest is a plain uniprocessor PC described by
+tests/x86/pc-guest.dts.
+
+
+A. Requirements
+---------------
+
+   - An Intel host with VT-x, EPT and unrestricted guest support, and
+     nested virtualization enabled in KVM:
+	# cat /sys/module/kvm_intel/parameters/nested	(must be Y or 1)
+     AMD SVM is not covered here; its backend does not have these
+     changes yet.
+   - QEMU (qemu-system-x86_64), dtc, mtools, sfdisk, mkfs.fat.
+   - Limine (the "limine" tool and limine-bios.sys). Tested with Limine
+     12; older releases spell "module_path" in limine.conf differently.
+   - A SeaBIOS source tree (tested with tag rel-1.17.0 from
+     https://gitlab.com/qemu-project/seabios.git).
+   - A 64-bit Linux kernel with the 8250 serial console built in. Any
+     distribution kernel works; Alpine's linux-virt 6.6 was used for
+     testing.
+
+
+B. Building Xvisor
+------------------
+
+	# make ARCH=x86 x86_64_generic-defconfig
+	# make -j$(nproc)
+
+This produces build/vmm.bin, a multiboot image that QEMU can boot
+directly with -kernel (no GRUB/ISO needed). Changing compiler flags in
+arch/x86/cpu/x86_64/objects.mk needs a "make clean" since the build does
+not track flag changes.
+
+
+C. Building SeaBIOS
+-------------------
+
+Upstream SeaBIOS works unmodified. Only the configuration matters:
+
+	# cd seabios
+	# git checkout rel-1.17.0
+	# cp <xvisor>/tests/x86/bios/configs/seabios-debug.config .config
+	# make olddefconfig && make
+
+The configuration enables the debug log (level 3) on the Bochs/QEMU debug
+console port 0x402 and disables drivers the guest doesn't have (USB,
+AHCI, NVMe, SCSI, TPM) so that the image still fits in 128KiB. The result
+is out/bios.bin.
+
+Xvisor emulates the debug console: when the guest writes to port 0x402,
+Xvisor prints the text on its own console prefixed with
+"[guest0/debugcon]". The BIOS images shipped with distributions have the
+debug log compiled out, so they boot but stay silent.
+
+
+D. Preparing the Xvisor disk
+----------------------------
+
+The first IDE disk given to QEMU (hda0 in Xvisor) holds the guest
+configuration. Xvisor mounts its first partition at boot and runs the
+script /system/init/startup from it (see "bootcmd" in
+arch/x86/board/x86_64_generic/dts/defconfig.dts).
+
+	# qemu-img create -f raw xvisor-hd.disk 64M
+	# echo 'start=2048, type=c' | sfdisk xvisor-hd.disk
+	# mkfs.fat -F 32 --offset 2048 xvisor-hd.disk
+
+	# dtc -q -I dts -O dtb -o pc-guest.dtb tests/x86/pc-guest.dts
+
+	# export MTOOLS_SKIP_CHECK=1
+	# mmd   -i xvisor-hd.disk@@1M ::/system ::/system/init
+	# mmd   -i xvisor-hd.disk@@1M ::/guests ::/guests/common
+	# mcopy -i xvisor-hd.disk@@1M pc-guest.dtb ::/guests/pc-guest.dtb
+	# mcopy -i xvisor-hd.disk@@1M <seabios>/out/bios.bin \
+		::/guests/common/bios-debug.bin
+	# mcopy -i xvisor-hd.disk@@1M tests/x86/xscripts/pc_guest.xscript \
+		::/system/init/startup
+
+The startup script loads the guest device tree, creates guest0, loads
+SeaBIOS twice (at 0xE0000 below 1MiB and at 0xFFFE0000 below 4GiB, where
+the processor fetches its first instruction after reset), starts the
+guest and connects its first UART to the Xvisor console.
+
+To start the guest by hand instead, copy the script anywhere else on the
+disk and run it from the Xvisor prompt:
+
+	XVisor# vfs run /guests/pc_guest.xscript
+
+After changing tests/x86/pc-guest.dts, only the DTB has to be replaced:
+
+	# dtc -q -I dts -O dtb -o pc-guest.dtb tests/x86/pc-guest.dts
+	# mcopy -o -i xvisor-hd.disk@@1M pc-guest.dtb ::/guests/pc-guest.dtb
+
+
+E. Preparing the guest disk
+---------------------------
+
+The second IDE disk given to QEMU (hda1 in Xvisor) is passed whole to the
+guest as a virtio block device (see "blkdev" in pc-guest.dts). SeaBIOS
+boots from it through its MBR.
+
+The boot partition must be FAT16: Limine refuses FAT32 volumes that are
+too small to be valid FAT32.
+
+	# qemu-img create -f raw guest.disk 32M
+	# echo 'start=2048, type=e, bootable' | sfdisk guest.disk
+	# mkfs.fat -F 16 -n GUEST_OS --offset 2048 guest.disk
+	# limine bios-install guest.disk
+
+	# mcopy -i guest.disk@@1M /usr/share/limine/limine-bios.sys ::/
+	# mcopy -i guest.disk@@1M tests/x86/os/configs/limine.conf ::/
+	# mcopy -i guest.disk@@1M <path>/vmlinuz ::/vmlinuz
+	# mcopy -i guest.disk@@1M <path>/initramfs.img ::/initramfs.img
+
+The kernel command line is in limine.conf:
+
+	console=ttyS0,115200 earlyprintk=serial,ttyS0,115200
+	nolapic noapic rdinit=/init panic=1
+
+"nolapic noapic" are needed because the guest only has the 8259 PIC;
+LAPIC and IOAPIC are not emulated yet.
+
+A minimal initramfs is a single static program as /init:
+
+	# cat > init.c <<EOF
+	#include <stdio.h>
+	#include <unistd.h>
+	int main(void)
+	{
+		printf("HELLO FROM X86 USERSPACE INIT (PID 1)!\n");
+		for (;;)
+			pause();
+	}
+	EOF
+	# mkdir -p initramfs && gcc -static -O2 -o initramfs/init init.c
+	# (cd initramfs && echo init | cpio -o -H newc | gzip) > initramfs.img
+
+A busybox based initramfs works the same way.
+
+
+F. Running
+----------
+
+	# qemu-system-x86_64 -enable-kvm -cpu host -m 1024M \
+		-kernel build/vmm.bin \
+		-append "earlyprint=serial@0 console=serial@0" \
+		-drive file=xvisor-hd.disk,format=raw,if=ide,index=0 \
+		-drive file=guest.disk,format=raw,if=ide,index=1 \
+		-display none -serial stdio
+
+"-cpu host" passes VT-x to Xvisor.
+
+To stop, leave the guest console with ESC x q and run "shutdown" at the
+Xvisor prompt. Xvisor powers the machine off through ACPI (S5) and QEMU
+exits. Ctrl-A X quits QEMU at any time.
+
+The output interleaves three sources:
+
+	<no prefix>		Xvisor itself
+	[guest0/debugcon]	SeaBIOS debug log (port 0x402)
+	[guest0/uart0]		guest serial port: SeaBIOS, Limine, Linux
+
+A successful boot looks like this (trimmed):
+
+	[guest0/debugcon] SeaBIOS (version rel-1.17.0-0-gb52ca86)
+	[guest0/debugcon] |0efef000| found virtio-blk at 00:01.0
+	[guest0/debugcon] Booting from Hard Disk...
+	[guest0/uart0] [    0.000000] Linux version 6.6.134-0-virt ...
+	[guest0/uart0] HELLO FROM X86 USERSPACE INIT (PID 1)!
+
+Under nested virtualization the whole sequence takes about a minute.
+
+
+G. Debugging
+------------
+
+   - Firmware problems: read the [guest0/debugcon] log first; SeaBIOS
+     reports every device it finds and every step of the boot.
+   - Linux problems: add "earlyprintk=serial,ttyS0,115200 debug" to the
+     command line in limine.conf.
+   - Guest exits: set VMX_EXIT_TRACE in
+     arch/x86/cpu/common/vm/vtx/intercept.c to N to print the first N VM
+     exits (reason, RIP, exit qualification, GPA).
+   - Unhandled exits, MSRs and port accesses are reported on the Xvisor
+     console. Unknown MSRs inject #GP into the guest (Linux probes some
+     MSRs with rdmsr_safe() and copes with that), ports without an
+     emulator behave like an empty bus.
+   - Host crashes or resets: run QEMU with
+	-no-reboot -action shutdown=pause -monitor telnet:127.0.0.1:55555,server,nowait
+     and inspect "info registers" from the monitor once QEMU stops.
+   - Guest memory: leave the guest console with the key sequence
+     ESC x q to get back to the Xvisor prompt, then use
+     "guest dumpmem guest0 <gpa> <size>".
+
+
+H. What the guest gets
+----------------------
+
+   - One vCPU in VMX non-root mode with EPT, VPID and unrestricted guest.
+     CPUID shows the host CPU minus features that are not virtualized;
+     XSAVE, AVX and AVX2 are offered.
+   - RAM 0-640KiB and 1MiB-256MiB, the VGA window as plain RAM, the BIOS
+     at 0xE0000 with an alias below 4GiB.
+   - 8259 PIC pair, 8254 PIT (with port 0x61), MC146818 RTC/CMOS, HPET,
+     i8042 keyboard controller, two 16550 UARTs, QEMU fw_cfg, i440FX
+     host bridge and one legacy virtio block device at a fixed I/O BAR.
+
+
+I. Limitations
+--------------
+
+   - No LAPIC/IOAPIC, no ACPI tables, no SMP guests.
+   - Guest reset (port 0xCF9, i8042 reset, triple fault) stops the guest
+     instead of resetting it.
+   - PCI BARs are fixed at the addresses given in the device tree and
+     cannot be moved by the guest.
+   - Linux can't calibrate the TSC against the PIT and falls back to
+     jiffies as clocksource.
+   - Extended FPU state is not switched between vCPUs; one vCPU per
+     physical CPU only.

@@ -1,9 +1,22 @@
 The following, in no specific order, are planned to be done:
 
 1. i8042 probe and detection based on ACPI tables.
-2. Support for IDE interface for hard drive.
-3. Complete the frame buffer support.
-4. All key handling (backspace, up-down, etc.)
-5. SMP Support.
+2. Complete the frame buffer support.
+3. All key handling (backspace, up-down, etc.)
+4. SMP Support.
+
+Guest support (Intel VT-x):
+
+5. LAPIC and IOAPIC emulation, so guests can run without
+   "nolapic noapic".
+6. ACPI tables for guests (via fw_cfg), then SMP guests.
+7. Guest reset through port 0xCF9, the i8042 reset command and triple
+   faults (the guest is stopped today).
+8. Let Linux calibrate the TSC against the PIT, or give it the TSC
+   frequency directly.
+9. Switch extended FPU state (XSAVE) between vCPUs sharing a CPU.
+10. Relocatable PCI BARs.
+11. VGA emulation.
+12. Bring the AMD SVM backend to the same level as VT-x.
 
 ... and lots more.
