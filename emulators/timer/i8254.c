@@ -54,6 +54,10 @@
 
 static void pit_irq_timer_update(pit_channel_state_t *s, s64 current_time);
 
+/* All PITs, so that the port 0x61 register can find its guest's PIT */
+static LIST_HEAD(pit_list);
+static DEFINE_SPINLOCK(pit_list_lock);
+
 /* get pit output bit */
 int pit_get_out(pit_channel_state_t *s, s64 current_time)
 {
@@ -191,7 +195,6 @@ static int pit_get_count(pit_channel_state_t *s)
 	return counter;
 }
 
-#if 0
 /* val must be 0 or 1 */
 static void pit_set_channel_gate(pit_common_state_t *s, pit_channel_state_t *sc,
                                  int val)
@@ -222,7 +225,6 @@ static void pit_set_channel_gate(pit_common_state_t *s, pit_channel_state_t *sc,
 	}
 	sc->gate = val;
 }
-#endif
 
 static inline void pit_load_count(pit_channel_state_t *s, int val)
 {
@@ -510,6 +512,10 @@ static int i8254_emulator_remove(struct vmm_emudev *edev)
 	pit_common_state_t *s = edev->priv;
 	int i;
 
+	vmm_spin_lock(&pit_list_lock);
+	list_del(&s->head);
+	vmm_spin_unlock(&pit_list_lock);
+
 	/* A pending timer event would otherwise fire on freed memory */
 	for (i = 0; i < 3; i++)
 		vmm_timer_event_stop(&s->channels[i].irq_timer);
@@ -562,6 +568,12 @@ static int i8254_emulator_probe(struct vmm_guest *guest,
 	s->channels[1].irq_disabled = 1;
 	s->channels[2].irq_disabled = 1;
 
+	s->guest = guest;
+	INIT_SPIN_LOCK(&s->port61_lock);
+	vmm_spin_lock(&pit_list_lock);
+	list_add_tail(&s->head, &pit_list);
+	vmm_spin_unlock(&pit_list_lock);
+
 	edev->priv = s;
 
 	goto i8254_emulator_probe_done;
@@ -595,6 +607,90 @@ static struct vmm_emulator i8254_emulator = {
 	.reset =       i8254_emulator_reset,
 	.remove =      i8254_emulator_remove,
 };
+
+/*
+ * Port 0x61: "NMI status and control" register of a PC. It exposes
+ * PIT channel 2, which software uses as a calibrated delay source
+ * (e.g. to measure the TSC frequency):
+ *   bit 0 (rw): channel 2 gate
+ *   bit 1 (rw): speaker data enable (no speaker here)
+ *   bit 4 (ro): DRAM refresh toggle, flips every ~15us
+ *   bit 5 (ro): channel 2 output
+ */
+#define PORT61_GATE2		0x01
+#define PORT61_SPKR_EN		0x02
+#define PORT61_REFRESH		0x10
+#define PORT61_OUT2		0x20
+#define PORT61_REFRESH_NS	15085	/* refresh toggle period */
+
+static pit_common_state_t *pit_find_by_guest(struct vmm_guest *guest)
+{
+	pit_common_state_t *s, *found = NULL;
+
+	vmm_spin_lock(&pit_list_lock);
+	list_for_each_entry(s, &pit_list, head) {
+		if (s->guest == guest) {
+			found = s;
+			break;
+		}
+	}
+	vmm_spin_unlock(&pit_list_lock);
+
+	return found;
+}
+
+/**
+ * i8254_port61_read() - Read the PC port 0x61 register of a guest
+ * @guest: guest whose PIT provides channel 2
+ * @val: register value
+ *
+ * Port 0x61 is decoded by the chipset next to the keyboard controller,
+ * so the i8042 emulator, which owns ports 0x60-0x64, forwards it here.
+ */
+int i8254_port61_read(struct vmm_guest *guest, u8 *val)
+{
+	pit_common_state_t *s = pit_find_by_guest(guest);
+	s64 now = vmm_timer_timestamp();
+	irq_flags_t flags;
+
+	if (!s) {
+		*val = 0xff;
+		return VMM_ENODEV;
+	}
+
+	vmm_spin_lock_irqsave(&s->port61_lock, flags);
+	*val = s->port61 & (PORT61_GATE2 | PORT61_SPKR_EN);
+	if (pit_get_out(&s->channels[2], now))
+		*val |= PORT61_OUT2;
+	if (udiv64(now, PORT61_REFRESH_NS) & 1)
+		*val |= PORT61_REFRESH;
+	vmm_spin_unlock_irqrestore(&s->port61_lock, flags);
+
+	return VMM_OK;
+}
+VMM_EXPORT_SYMBOL(i8254_port61_read);
+
+/**
+ * i8254_port61_write() - Write the PC port 0x61 register of a guest
+ * @guest: guest whose PIT provides channel 2
+ * @val: new register value (only the gate/speaker bits are writable)
+ */
+int i8254_port61_write(struct vmm_guest *guest, u8 val)
+{
+	pit_common_state_t *s = pit_find_by_guest(guest);
+	irq_flags_t flags;
+
+	if (!s)
+		return VMM_ENODEV;
+
+	vmm_spin_lock_irqsave(&s->port61_lock, flags);
+	s->port61 = val & (PORT61_GATE2 | PORT61_SPKR_EN);
+	pit_set_channel_gate(s, &s->channels[2], !!(val & PORT61_GATE2));
+	vmm_spin_unlock_irqrestore(&s->port61_lock, flags);
+
+	return VMM_OK;
+}
+VMM_EXPORT_SYMBOL(i8254_port61_write);
 
 static int __init i8254_emulator_init(void)
 {

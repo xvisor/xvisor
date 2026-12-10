@@ -33,6 +33,7 @@
 #include <vmm_modules.h>
 #include <vmm_devemu.h>
 #include <emu/input/ps2_emu.h>
+#include <emu/i8254.h>
 
 #define MODULE_DESC			"i8042 Emulator"
 #define MODULE_AUTHOR			"Himanshu Chauhan"
@@ -390,10 +391,14 @@ static void kbd_write_data(void *opaque, physical_addr_t addr,
 /*
  * The emulated region spans I/O ports 0x60-0x64:
  *   0x60 (offset 0): data
+ *   0x61 (offset 1): NMI status/control, PIT channel 2 gate/output.
+ *                    Not part of the i8042, but sits in the middle of
+ *                    its ports, so it is forwarded to the PIT emulator.
  *   0x64 (offset 4): status (read) / command (write)
  * Anything else in between reads as an empty bus.
  */
 #define I8042_DATA_OFFS		0
+#define I8042_PORT61_OFFS	1
 #define I8042_CMD_OFFS		4
 
 static u32 i8042_readb(i8042_emu_state_t *s, physical_addr_t addr)
@@ -405,6 +410,11 @@ static u32 i8042_readb(i8042_emu_state_t *s, physical_addr_t addr)
 		return kbd_read_data(s, 0, 1) & 0xff;
 	case I8042_CMD_OFFS:
 		return kbd_read_status(s, 0, 1) & 0xff;
+#ifdef CONFIG_EMU_TIMER_INTEL_8254
+	case I8042_PORT61_OFFS:
+		i8254_port61_read(s->guest, &val);
+		return val;
+#endif
 	default:
 		return val;
 	}
@@ -420,6 +430,11 @@ static void i8042_writeb(i8042_emu_state_t *s, physical_addr_t addr,
 	case I8042_CMD_OFFS:
 		kbd_write_command(s, 0, value & 0xff, 1);
 		break;
+#ifdef CONFIG_EMU_TIMER_INTEL_8254
+	case I8042_PORT61_OFFS:
+		i8254_port61_write(s->guest, value & 0xff);
+		break;
+#endif
 	default:
 		break;
 	}
