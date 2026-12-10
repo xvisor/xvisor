@@ -34,6 +34,7 @@
 #include <vm/vmx.h>
 #include <vm/vmx_intercept.h>
 #include <vm/vmcs_auditor.h>
+#include <arch_cpu_irq.h>
 #include <x86_debug_log.h>
 
 DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(vmx, X86_DEBUG_LOG_LVL_INFO);
@@ -413,6 +414,63 @@ static int __vmcs_run(struct vcpu_hw_context *context, u32 resume)
 	return VMM_OK;
 }
 
+/* Enable or disable "interrupt-window exiting" */
+static void vmx_set_intr_window_exiting(struct vcpu_hw_context *context,
+					bool enable)
+{
+	u32 ctls = context->vmx_proc_ctls;
+
+	if (enable)
+		ctls |= CPU_BASED_VIRTUAL_INTR_PENDING;
+	else
+		ctls &= ~CPU_BASED_VIRTUAL_INTR_PENDING;
+
+	if (ctls != context->vmx_proc_ctls) {
+		context->vmx_proc_ctls = ctls;
+		__vmwrite(CPU_BASED_VM_EXEC_CONTROL, ctls);
+	}
+}
+
+/**
+ * vmx_inject_pending_interrupt - deliver the guest INTR line
+ *
+ * Called with host interrupts disabled right before VM entry. If the
+ * interrupt controller asserts INTR and the guest can take an interrupt
+ * (RFLAGS.IF=1 and no STI/MOV-SS shadow), the interrupt is acknowledged
+ * (INTA cycle) and its vector injected as an external interrupt.
+ * Otherwise interrupt-window exiting makes the processor exit as soon
+ * as the guest becomes interruptible, so that we can try again.
+ *
+ * Only one event can be injected per entry. If one is already queued
+ * (an exception or a re-injected event) the interrupt waits for the
+ * window as well.
+ */
+static void vmx_inject_pending_interrupt(struct vcpu_hw_context *context)
+{
+	struct vmm_guest *guest = context->assoc_vcpu->guest;
+	bool want_window = FALSE;
+	int vector;
+
+	if (arch_guest_intr_pending(guest)) {
+		if (vmr(VM_ENTRY_INTR_INFO_FIELD) & INTR_INFO_VALID_MASK) {
+			want_window = TRUE;
+		} else if ((vmr(GUEST_RFLAGS) & X86_EFLAGS_IF) &&
+			   !(vmr(GUEST_INTERRUPTIBILITY_INFO) & 0x3)) {
+			vector = arch_guest_intr_ack(guest);
+			if (vector >= 0)
+				__vmwrite(VM_ENTRY_INTR_INFO_FIELD,
+					  (vector & 0xff)
+					  | INTR_INFO_VALID_MASK);
+			/* More interrupts may be lined up behind it */
+			want_window = arch_guest_intr_pending(guest);
+		} else {
+			want_window = TRUE;
+		}
+	}
+
+	vmx_set_intr_window_exiting(context, want_window);
+}
+
 static void vmx_vcpu_run(struct vcpu_hw_context *context)
 {
 	int rc;
@@ -430,6 +488,16 @@ static void vmx_vcpu_run(struct vcpu_hw_context *context)
 		__vmptrld(context->vmcs_pa);
 		context->vmcs_state  |=  (VMCS_STATE_ACTIVE | VMCS_STATE_CURRENT);
 	}
+
+	/*
+	 * Interrupts stay disabled from the injection decision until the
+	 * VM entry. An interrupt arriving in between stays pending in the
+	 * host LAPIC and causes an immediate VM exit, so no event is ever
+	 * lost or injected late. The entry asm re-enables interrupts after
+	 * the VM exit.
+	 */
+	arch_cpu_irq_disable();
+	vmx_inject_pending_interrupt(context);
 
 	if (likely(context->vmcs_state & VMCS_STATE_LAUNCHED)) {
 		rc = __vmcs_run(context, 1);
