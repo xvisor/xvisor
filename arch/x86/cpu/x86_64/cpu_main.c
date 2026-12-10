@@ -246,6 +246,9 @@ static void __init boot_modules_move(struct multiboot_info *binfo)
 	u64 daddr, saddr;
 	int i;
 
+	if (!binfo->mods_count)
+		return;
+
 	__create_bootstrap_pgtbl_entry(binfo->mods_addr, binfo->mods_addr,
 				       4096, 0, 0);
 
@@ -255,8 +258,10 @@ static void __init boot_modules_move(struct multiboot_info *binfo)
 	 * If we are already beyond safe limit, we don't need
 	 * to move the modules.
 	 */
-	if ((modlist->mod_start >> 20) > CONFIG_VAPOOL_SIZE_MB)
+	if ((modlist->mod_start >> 20) > CONFIG_VAPOOL_SIZE_MB) {
+		__delete_bootstrap_pgtbl_entry(binfo->mods_addr);
 		return;
+	}
 
 	/* Calculate total size of modules to be moved. */
 	for (i = 0; i < binfo->mods_count; i++) {
