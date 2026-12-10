@@ -149,6 +149,8 @@ struct vcpu_hw_context {
 	/* Line buffer for guest writes to the debug console port (0x402) */
 	char dbgcon_buf[128];
 	int dbgcon_len;
+	/* Guest XCR0 (XSAVE feature enable mask), loaded before VM entry */
+	u64 vmx_xcr0;
 
 	unsigned int		host_msr_count;
 	struct vmx_msr_entry	*host_msr_area;

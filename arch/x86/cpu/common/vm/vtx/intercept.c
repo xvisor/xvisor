@@ -218,6 +218,16 @@ static void vmx_requeue_idt_vectoring_event(void)
 #define CPUID1_ECX_AES		(1U << 25)
 #define CPUID1_ECX_RDRAND	(1U << 30)
 #define CPUID1_ECX_HYPERVISOR	(1U << 31)
+/* Offered only when the host supports XSAVE (vmx_guest_xcr0_mask) */
+#define CPUID1_ECX_FMA		(1U << 12)
+#define CPUID1_ECX_XSAVE	(1U << 26)
+#define CPUID1_ECX_OSXSAVE	(1U << 27)
+#define CPUID1_ECX_AVX		(1U << 28)
+#define CPUID1_ECX_F16C		(1U << 29)
+#define CPUID1_ECX_XSAVE_SET	(CPUID1_ECX_FMA | CPUID1_ECX_XSAVE	\
+				 | CPUID1_ECX_AVX | CPUID1_ECX_F16C)
+#define CPUID7_EBX_AVX2		(1U << 5)
+#define XSTATE_AVX		(1ULL << 2)
 
 #define CPUID1_ECX_ALLOWED	(CPUID1_ECX_SSE3 | CPUID1_ECX_PCLMUL	\
 				 | CPUID1_ECX_SSSE3 | CPUID1_ECX_CX16	\
@@ -283,7 +293,17 @@ static void vmx_handle_cpuid(struct vcpu_hw_context *context)
 		 * logical processor with initial APIC ID 0 (UP guest).
 		 */
 		b = (b & 0x0000ffff) | (1 << 16);
-		c &= CPUID1_ECX_ALLOWED;
+		if (vmx_guest_xcr0_mask) {
+			/* OSXSAVE mirrors the guest's own CR4, not ours */
+			c &= (CPUID1_ECX_ALLOWED | CPUID1_ECX_XSAVE_SET);
+			if (!(vmx_guest_xcr0_mask & XSTATE_AVX))
+				c &= ~(CPUID1_ECX_AVX | CPUID1_ECX_FMA |
+				       CPUID1_ECX_F16C);
+			if (context->vmx_cr4_shadow & X86_CR4_OSXSAVE)
+				c |= CPUID1_ECX_OSXSAVE;
+		} else {
+			c &= CPUID1_ECX_ALLOWED;
+		}
 		c |= CPUID1_ECX_HYPERVISOR;
 		d &= CPUID1_EDX_ALLOWED;
 		break;
@@ -301,9 +321,38 @@ static void vmx_handle_cpuid(struct vcpu_hw_context *context)
 	case 0x7:
 		if (subleaf == 0) {
 			a = 0;			/* no further subleaves */
-			b &= CPUID7_EBX_ALLOWED;
+			b &= CPUID7_EBX_ALLOWED |
+			     ((vmx_guest_xcr0_mask & XSTATE_AVX) ?
+			      CPUID7_EBX_AVX2 : 0);
 			c = 0;
 			d = 0;
+		} else {
+			a = b = c = d = 0;
+		}
+		break;
+
+	case 0xd:
+		/*
+		 * XSAVE state enumeration, limited to the components in
+		 * vmx_guest_xcr0_mask. The guest's XCR0 is loaded whenever
+		 * it runs, so the host's "size for enabled features" values
+		 * (subleaf 0 EBX) already describe the guest.
+		 */
+		if (!vmx_guest_xcr0_mask) {
+			a = b = c = d = 0;
+		} else if (subleaf == 0) {
+			a = (u32)vmx_guest_xcr0_mask;
+			d = 0;
+			/* Max size over all offered components */
+			c = (vmx_guest_xcr0_mask & XSTATE_AVX) ?
+				(576 + 256) : 576;
+		} else if (subleaf == 1) {
+			/* XSAVEOPT only: no XSAVES/XSS, no XSAVEC */
+			a &= 0x1;
+			b = c = d = 0;
+		} else if (subleaf < 64 &&
+			   (vmx_guest_xcr0_mask & (1ULL << subleaf))) {
+			/* Size/offset of an offered component: as is */
 		} else {
 			a = b = c = d = 0;
 		}
@@ -350,7 +399,7 @@ static void vmx_handle_cpuid(struct vcpu_hw_context *context)
 	default:
 		/*
 		 * Monitor/MWAIT (5), thermal (6), perfmon (0xa), topology
-		 * (0xb/0x1f), XSAVE (0xd), RDT, SGX, PT, hypervisor range
+		 * (0xb/0x1f), RDT, SGX, PT, hypervisor range
 		 * (0x40000000+) and anything unknown: not available.
 		 */
 		a = b = c = d = 0;
@@ -1038,6 +1087,8 @@ static int vmx_handle_hlt(struct vcpu_hw_context *context)
 	return VMM_OK;
 }
 
+static int vmx_handle_xsetbv(struct vcpu_hw_context *context);
+
 /*
  * ---------------------------------------------------------------------
  * Exit dispatcher
@@ -1111,6 +1162,9 @@ static int vmx_handle_vmexit(struct vcpu_hw_context *context, u32 exit_reason)
 		vmx_inject_ud(context);
 		return VMM_OK;
 
+	case EXIT_REASON_XSETBV:
+		return vmx_handle_xsetbv(context);
+
 	case EXIT_REASON_CR_ACCESS:
 		return vmx_handle_crx_exit(context);
 
@@ -1137,6 +1191,41 @@ static int vmx_handle_vmexit(struct vcpu_hw_context *context, u32 exit_reason)
 			      "Unhandled VM exit reason %d\n", exit_reason);
 		return VMM_EFAIL;
 	}
+}
+
+/*
+ * XSETBV: set an extended control register. Only XCR0 exists. The
+ * hardware already checked CPL and CR4.OSXSAVE (those faults have
+ * priority over the VM exit); we check the value as the SDM requires
+ * and keep it as the vCPU's XCR0, loaded before every VM entry.
+ */
+static int vmx_handle_xsetbv(struct vcpu_hw_context *context)
+{
+	u32 index = (u32)context->g_regs[GUEST_REGS_RCX];
+	u64 val = ((context->g_regs[GUEST_REGS_RDX] & 0xffffffffULL) << 32) |
+		  (context->g_regs[GUEST_REGS_RAX] & 0xffffffffULL);
+
+	if (!vmx_guest_xcr0_mask) {
+		vmx_inject_ud(context);
+		return VMM_OK;
+	}
+
+	/*
+	 * x87 state can't be disabled, AVX needs SSE, and only offered
+	 * components may be enabled.
+	 */
+	if (index != 0 || !(val & 0x1) ||
+	    (val & ~vmx_guest_xcr0_mask) ||
+	    ((val & XSTATE_AVX) && !(val & 0x2))) {
+		vmx_inject_gp(context);
+		return VMM_OK;
+	}
+
+	context->vmx_xcr0 = val;
+	xsetbv(0, val);
+	vmx_skip_instruction(context);
+
+	return VMM_OK;
 }
 
 /*

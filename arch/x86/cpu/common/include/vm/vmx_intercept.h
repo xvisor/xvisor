@@ -86,6 +86,12 @@ typedef union vmx_io_exit_qualification {
 
 extern void vmx_vcpu_exit(struct vcpu_hw_context *context);
 
+/*
+ * XSAVE state components offered to guests (subset of x87 | SSE | AVX
+ * supported by the host). Zero when the host has no XSAVE.
+ */
+extern u64 vmx_guest_xcr0_mask;
+
 /* Queue a hardware exception to be delivered on the next VM entry */
 extern void vmx_inject_exception(struct vcpu_hw_context *context, u32 vector,
 				 bool has_err, u32 err);
