@@ -35,6 +35,7 @@
 #include <vm/svm.h>
 #include <libs/stringlib.h>
 #include <arch_guest_helper.h>
+#include <arch_barrier.h>
 
 DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(arch_guest_helper, X86_DEBUG_LOG_LVL_INFO);
 
@@ -204,6 +205,64 @@ inline void arch_set_guest_pic_list(struct vmm_guest *guest, void *plist)
 void arch_set_guest_master_pic(struct vmm_guest *guest, struct i8259_state *pic)
 {
 	x86_guest_priv(guest)->master_pic = pic;
+}
+
+/**
+ * arch_guest_set_intr_ctrl - connect an interrupt controller to INTR
+ * @guest:   guest whose vCPU INTR pin is driven
+ * @opaque:  controller private data passed back to the callbacks
+ * @pending: returns true while the INTR output is asserted
+ * @ack:     interrupt acknowledge cycle, returns vector (or < 0)
+ *
+ * Returns VMM_OK if the vCPU fetches interrupts through these callbacks
+ * (Intel VMX), or VMM_ENOTSUPP if the controller has to push interrupts
+ * to the vCPU itself (AMD SVM still works that way).
+ */
+int arch_guest_set_intr_ctrl(struct vmm_guest *guest, void *opaque,
+			     bool (*pending)(void *opaque),
+			     int (*ack)(void *opaque))
+{
+	struct x86_guest_priv *priv = x86_guest_priv(guest);
+
+	if (cpu_info.vendor != x86_VENDOR_INTEL)
+		return VMM_ENOTSUPP;
+
+	priv->intr_ctrl.opaque = opaque;
+	priv->intr_ctrl.ack = ack;
+	/* Publish pending() last: it is what the vCPU polls. */
+	arch_smp_mb();
+	priv->intr_ctrl.pending = pending;
+
+	return VMM_OK;
+}
+
+/**
+ * arch_guest_intr_pending - is the guest INTR pin asserted?
+ */
+bool arch_guest_intr_pending(struct vmm_guest *guest)
+{
+	struct x86_guest_priv *priv = x86_guest_priv(guest);
+
+	if (!priv || !priv->intr_ctrl.pending)
+		return FALSE;
+
+	return priv->intr_ctrl.pending(priv->intr_ctrl.opaque);
+}
+
+/**
+ * arch_guest_intr_ack - acknowledge the pending interrupt
+ *
+ * Returns the vector to be delivered to the guest or a negative
+ * value when no interrupt is pending anymore.
+ */
+int arch_guest_intr_ack(struct vmm_guest *guest)
+{
+	struct x86_guest_priv *priv = x86_guest_priv(guest);
+
+	if (!priv || !priv->intr_ctrl.ack)
+		return -1;
+
+	return priv->intr_ctrl.ack(priv->intr_ctrl.opaque);
 }
 
 /*---------------------------------*

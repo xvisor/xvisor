@@ -40,6 +40,24 @@
 /* When CPU exited from VM mode for VMM to handle */
 #define GUEST_VM_EXIT_SW_CODE	0x81
 
+/*! \brief Interrupt controller driving a vCPU's INTR pin
+ *
+ * On a PC the CPU has a single maskable interrupt input (INTR). Whatever
+ * interrupt controller sits in front of it (8259 PIC today, LAPIC later)
+ * registers these callbacks. The VMX entry path polls them just before
+ * each VM entry:
+ *
+ *  - pending(): Is the INTR line asserted? Must not change any state.
+ *  - ack():     The CPU accepted the interrupt (the equivalent of the
+ *               INTA bus cycle). Returns the vector to deliver or a
+ *               negative value if the interrupt went away (spurious).
+ */
+struct x86_intr_ctrl {
+	void *opaque;
+	bool (*pending)(void *opaque);
+	int (*ack)(void *opaque);
+};
+
 /*! \brief x86 Guest private information
  *
  * This contains the private information for x86
@@ -56,7 +74,15 @@ struct x86_guest_priv {
 	u64 tot_ram_sz;
 	/**< End of guest RAM that lies above 1MiB (for CMOS memory size) */
 	physical_addr_t ram_end_above_1m;
+	/**< Interrupt controller connected to the vCPU INTR pin */
+	struct x86_intr_ctrl intr_ctrl;
 };
+
+extern int arch_guest_set_intr_ctrl(struct vmm_guest *guest, void *opaque,
+				    bool (*pending)(void *opaque),
+				    int (*ack)(void *opaque));
+extern bool arch_guest_intr_pending(struct vmm_guest *guest);
+extern int arch_guest_intr_ack(struct vmm_guest *guest);
 
 /*!def x86_guest_priv(guest) is to access guest private information */
 #define x86_guest_priv(guest) ((struct x86_guest_priv *)(guest->arch_priv))

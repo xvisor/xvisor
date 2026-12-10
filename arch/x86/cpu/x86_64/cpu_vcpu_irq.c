@@ -97,7 +97,12 @@ int arch_vcpu_irq_deassert(struct vmm_vcpu *vcpu, u32 irq_no, u64 reason)
 	return VMM_OK;
 }
 
+/*
+ * Used by the core WFI logic (vmm_vcpu_irq_wait_timeout()) to decide
+ * whether a halted vCPU may go to sleep. On x86 the interrupt state
+ * lives in the emulated interrupt controller driving the INTR pin.
+ */
 bool arch_vcpu_irq_pending(struct vmm_vcpu *vcpu)
 {
-        return false;
+	return arch_guest_intr_pending(vcpu->guest);
 }
