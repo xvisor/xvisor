@@ -377,299 +377,332 @@ static void vmcs_init_host_env(void)
 	__vmwrite(HOST_IA32_EFER, EFER_LMA | EFER_LME);
 }
 
-void set_pin_based_exec_controls(void)
+/*
+ * ---------------------------------------------------------------------
+ * VMCS execution control setup
+ * ---------------------------------------------------------------------
+ *
+ * Every VMX control field has an associated capability MSR which tells
+ * which bits are "allowed-0" (may be cleared) and "allowed-1" (may be
+ * set). vmx_detect_capability() stores them as:
+ *
+ *   <ctl>_default0 : bits which MUST be 1 (the low dword of the MSR)
+ *   <ctl>_default1 : bits which MAY be 1  (the high dword of the MSR)
+ *
+ * vmx_adjust_controls() merges the bits we want with these
+ * constraints. Bits that are "required" by us but not supported by the
+ * processor are a fatal configuration error.
+ */
+static u32 vmx_adjust_controls(const char *name, u32 required,
+			       u32 optional, u32 must_be_1,
+			       u32 may_be_1)
 {
-	u32 pin_controls[] = {PIN_BASED_EXT_INTR_MASK,
-			      PIN_BASED_NMI_EXITING,
-			      PIN_BASED_VIRTUAL_NMIS,
-			      PIN_BASED_PREEMPTION_TIMER,
-			      PIN_BASED_PROCESS_INTRS};
-	u32 pin_controls_processed = (PIN_BASED_EXT_INTR_MASK |
-				      PIN_BASED_NMI_EXITING |
-				      PIN_BASED_VIRTUAL_NMIS |
-				      PIN_BASED_PREEMPTION_TIMER |
-				      PIN_BASED_PROCESS_INTRS);
-	u32 vmx_pin_based_control = 0;
-	u32 i = 0;
-	u32 nr_pin_controls = sizeof(pin_controls)/sizeof(u32);
+	u32 ctl = (required | optional | must_be_1) & may_be_1;
 
-	/* Set the single settings */
-	vmx_pin_based_control |= (vmx_pin_based_exec_default1 &
-				  vmx_pin_based_exec_default0);
-	pin_controls_processed &= ~(vmx_pin_based_exec_default1 &
-				    vmx_pin_based_exec_default0);
+	if ((ctl & required) != required)
+		vmm_panic("VMX: %s controls 0x%x required but processor "
+			  "only allows 0x%x\n", name, required, may_be_1);
 
-	for (i = 0; i < nr_pin_controls; i++) {
-		if (!(pin_controls[i] & pin_controls_processed))
-			/* one of the single settings. Already set
-			 * in the previous step so skip */
-			continue;
-
-		/* controls that allow 0 or 1 settings */
-		switch(pin_controls[i]) {
-		case PIN_BASED_EXT_INTR_MASK:
-			/* we want to support this, set 1 for external
-			 * interrupts to cause VM exits */
-			vmx_pin_based_control |= PIN_BASED_EXT_INTR_MASK;
-			break;
-
-		default:
-			break;
-		}
-	}
-
-	/* Initialize pin based control */
-	__vmwrite(PIN_BASED_VM_EXEC_CONTROL, vmx_pin_based_control);
+	return ctl;
 }
 
-void set_proc_based_exec_controls(void)
+/*
+ * Pin based controls:
+ *  - External interrupts always cause a VM exit. Physical interrupts
+ *    belong to the host (timers, disks, ...). We do NOT acknowledge the
+ *    interrupt on exit, so it stays pending in the host LAPIC and is
+ *    delivered through the host IDT as soon as the host re-enables
+ *    interrupts after the VM exit.
+ *  - NMIs exit as well so that a host NMI is never delivered to guest.
+ */
+static void vmx_setup_pin_controls(void)
 {
-	u32 proc_controls[] = {CPU_BASED_VIRTUAL_INTR_PENDING,
-			       CPU_BASED_USE_TSC_OFFSETING,
-			       CPU_BASED_HLT_EXITING,
-			       CPU_BASED_INVLPG_EXITING,
-			       CPU_BASED_MWAIT_EXITING,
-			       CPU_BASED_RDPMC_EXITING,
-			       CPU_BASED_RDTSC_EXITING,
-			       CPU_BASED_CR3_LOAD_EXITING,
-			       CPU_BASED_CR3_STORE_EXITING,
-			       CPU_BASED_CR8_LOAD_EXITING,
-			       CPU_BASED_CR8_STORE_EXITING,
-			       CPU_BASED_TPR_SHADOW,
-			       CPU_BASED_VIRTUAL_NMI_PENDING,
-			       CPU_BASED_MOV_DR_EXITING,
-			       CPU_BASED_UNCOND_IO_EXITING,
-			       CPU_BASED_ACTIVATE_IO_BITMAP,
-			       CPU_BASED_MONITOR_TRAP_FLAG,
-			       CPU_BASED_ACTIVATE_MSR_BITMAP,
-			       CPU_BASED_MONITOR_EXITING,
-			       CPU_BASED_PAUSE_EXITING,
-			       CPU_BASED_ACTIVATE_SECONDARY_CONTROLS};
-	u32 proc_controls_processed = (CPU_BASED_VIRTUAL_INTR_PENDING |
-				       CPU_BASED_USE_TSC_OFFSETING |
-				       CPU_BASED_HLT_EXITING |
-				       CPU_BASED_INVLPG_EXITING |
-				       CPU_BASED_MWAIT_EXITING |
-				       CPU_BASED_RDPMC_EXITING |
-				       CPU_BASED_RDTSC_EXITING |
-				       CPU_BASED_CR3_LOAD_EXITING |
-				       CPU_BASED_CR3_STORE_EXITING |
-				       CPU_BASED_CR8_LOAD_EXITING |
-				       CPU_BASED_CR8_STORE_EXITING |
-				       CPU_BASED_TPR_SHADOW |
-				       CPU_BASED_VIRTUAL_NMI_PENDING |
-				       CPU_BASED_MOV_DR_EXITING |
-				       CPU_BASED_UNCOND_IO_EXITING |
-				       CPU_BASED_ACTIVATE_IO_BITMAP |
-				       CPU_BASED_MONITOR_TRAP_FLAG |
-				       CPU_BASED_ACTIVATE_MSR_BITMAP |
-				       CPU_BASED_MONITOR_EXITING |
-				       CPU_BASED_PAUSE_EXITING |
-				       CPU_BASED_ACTIVATE_SECONDARY_CONTROLS);
-	u32 vmx_proc_based_control = 0;
-	u32 vmx_proc_secondary_control = 0;
-	u32 i = 0;
-	u32 nr_proc_controls = sizeof(proc_controls)/sizeof(u32);
+	u32 ctl = vmx_adjust_controls("pin-based",
+				      PIN_BASED_EXT_INTR_MASK
+				      | PIN_BASED_NMI_EXITING,
+				      0,
+				      vmx_pin_based_exec_default0,
+				      vmx_pin_based_exec_default1);
 
-	/* Set the single settings */
-	vmx_proc_based_control |= (vmx_cpu_based_exec_default1 &
-				   vmx_cpu_based_exec_default0);
-	proc_controls_processed &= ~(vmx_cpu_based_exec_default1 &
-				     vmx_cpu_based_exec_default0);
-
-	for (i = 0; i < nr_proc_controls; i++) {
-		if (!(proc_controls[i] & proc_controls_processed))
-			/* one of the single settings. Already set
-			 * in the previous step so skip */
-			continue;
-
-		/* controls that allow 0 or 1 settings */
-		switch(proc_controls[i]) {
-		case CPU_BASED_HLT_EXITING:
-		case CPU_BASED_INVLPG_EXITING:
-		case CPU_BASED_CR3_LOAD_EXITING:
-		case CPU_BASED_CR3_STORE_EXITING:
-		case CPU_BASED_ACTIVATE_IO_BITMAP:
-		case CPU_BASED_ACTIVATE_MSR_BITMAP:
-		case CPU_BASED_ACTIVATE_SECONDARY_CONTROLS:
-		case CPU_BASED_MONITOR_EXITING:
-		case CPU_BASED_PAUSE_EXITING:
-			/* we want to support this, set 1 for external
-			 * interrupts to cause VM exits */
-			vmx_proc_based_control |= proc_controls[i];
-
-			if (proc_controls[i] == CPU_BASED_ACTIVATE_SECONDARY_CONTROLS) {
-				vmx_proc_secondary_control = 0;
-				if (!(SECONDARY_EXEC_ENABLE_EPT & vmx_secondary_exec_control)) {
-						vmm_panic("EPT is not allowed in secondary exec controls\n");
-				} else {
-					vmm_printf("Enabling EPT.\n");
-					vmx_proc_secondary_control |= SECONDARY_EXEC_ENABLE_EPT;
-				}
-				if (!(SECONDARY_EXEC_ENABLE_VPID & vmx_secondary_exec_control)) {
-					vmm_panic("VPID is not allowed in secondary exec controls\n");
-				} else {
-					vmm_printf("Enabling VPID\n");
-					vmx_proc_secondary_control |= SECONDARY_EXEC_ENABLE_VPID;
-				}
-				if (!(SECONDARY_EXEC_UNRESTRICTED_GUEST & vmx_secondary_exec_control)) {
-					vmm_panic("Unrestricted guest is not allowed in seconary exec controls\n");
-				} else {
-					vmm_printf("Enabling unrestricted guest.\n");
-					vmx_proc_secondary_control |= SECONDARY_EXEC_UNRESTRICTED_GUEST;
-				}
-
-				__vmwrite(SECONDARY_VM_EXEC_CONTROL, vmx_proc_secondary_control);
-			}
-			break;
-
-		default:
-			break;
-		}
-	}
-
-	/* Initialize proc based control */
-	__vmwrite(CPU_BASED_VM_EXEC_CONTROL, vmx_proc_based_control);
+	__vmwrite(PIN_BASED_VM_EXEC_CONTROL, ctl);
 }
 
-void set_vmx_entry_exec_controls(void)
+/*
+ * Primary processor based controls:
+ *  - HLT exits so that an idle guest gives up the physical CPU.
+ *  - Every port I/O exits (unconditional I/O exiting, no I/O bitmap).
+ *    Guests must never touch real host ports, and every legacy PC port
+ *    which has no emulator behaves like an empty ISA bus.
+ *  - MSR accesses are filtered through the MSR bitmap.
+ *  - CR8 (TPR) accesses exit. Without a TPR shadow, a guest CR8 write
+ *    would otherwise change the *host* LAPIC TPR.
+ *  - MONITOR/MWAIT exit (we do not advertise them, #UD is injected).
+ *  - CR3 load/store and INVLPG do NOT exit: EPT virtualises the
+ *    guest physical address space so the guest owns its page tables.
+ *  - Interrupt window exiting is toggled at runtime (see vmx.c).
+ */
+static u32 vmx_setup_proc_controls(void)
 {
-	u32 entry_controls[] = {VM_ENTRY_LOAD_DEBUG_CONTROLS,
-				VM_ENTRY_IA32E_MODE,
-				VM_ENTRY_SMM,
-				VM_ENTRY_DEACT_DUAL_MONITOR,
-				VM_ENTRY_LOAD_PERF_GLOBAL_CTRL,
-				VM_ENTRY_LOAD_GUEST_PAT,
-				VM_ENTRY_LOAD_GUEST_EFER,
-				VM_ENTRY_LOAD_GUEST_BNDCFGS,
-				VM_ENTRY_CONCEAL_VMX_PT};
-	u32 entry_controls_processed = (VM_ENTRY_LOAD_DEBUG_CONTROLS |
-					VM_ENTRY_IA32E_MODE |
-					VM_ENTRY_SMM |
-					VM_ENTRY_DEACT_DUAL_MONITOR |
-					VM_ENTRY_LOAD_PERF_GLOBAL_CTRL |
-					VM_ENTRY_LOAD_GUEST_PAT |
-					VM_ENTRY_LOAD_GUEST_EFER |
-					VM_ENTRY_LOAD_GUEST_BNDCFGS |
-					VM_ENTRY_CONCEAL_VMX_PT);
-	u32 vmx_entry_control = 0;
-	u32 i = 0;
-	u32 nr_entry_controls = sizeof(entry_controls)/sizeof(u32);
+	u32 ctl = vmx_adjust_controls("cpu-based",
+				      CPU_BASED_HLT_EXITING
+				      | CPU_BASED_UNCOND_IO_EXITING
+				      | CPU_BASED_ACTIVATE_MSR_BITMAP
+				      | CPU_BASED_CR8_LOAD_EXITING
+				      | CPU_BASED_CR8_STORE_EXITING
+				      | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
+				      CPU_BASED_MWAIT_EXITING
+				      | CPU_BASED_MONITOR_EXITING,
+				      vmx_cpu_based_exec_default0,
+				      vmx_cpu_based_exec_default1);
 
-	/* Set the single settings */
-	vmx_entry_control |= (vmx_vmentry_default1 &
-			      vmx_vmentry_default0);
-	entry_controls_processed &= ~(vmx_vmentry_default1 &
-				      vmx_vmentry_default0);
+	/*
+	 * The "true" capability MSRs allow CR3 load/store exiting to be
+	 * turned off. Make sure we really cleared them if allowed.
+	 */
+	ctl &= ~((CPU_BASED_CR3_LOAD_EXITING | CPU_BASED_CR3_STORE_EXITING
+		  | CPU_BASED_INVLPG_EXITING) & ~vmx_cpu_based_exec_default0);
 
-	for (i = 0; i < nr_entry_controls; i++) {
-		if (!(entry_controls[i] & entry_controls_processed))
-			/* one of the single settings. Already set
-			 * in the previous step so skip */
-			continue;
+	__vmwrite(CPU_BASED_VM_EXEC_CONTROL, ctl);
 
-		/* controls that allow 0 or 1 settings */
-		switch(entry_controls[i]) {
-		case VM_ENTRY_LOAD_DEBUG_CONTROLS:
-			vmx_entry_control |= entry_controls[i];
-			break;
-
-		case VM_ENTRY_DEACT_DUAL_MONITOR:
-			vmx_entry_control &= ~VM_ENTRY_DEACT_DUAL_MONITOR;
-			break;
-
-		default:
-			break;
-		}
-	}
-
-	/* Initialize VMEntry control */
-	__vmwrite(VM_ENTRY_CONTROLS, vmx_entry_control);
+	return ctl;
 }
 
-void set_vmx_exit_exec_controls(void)
+/*
+ * Secondary processor based controls:
+ *  - EPT: hardware second level translation (GPA -> HPA).
+ *  - VPID: tag guest TLB entries so that a VM exit doesn't flush them.
+ *  - Unrestricted guest: the guest may run in real mode and in
+ *    protected mode without paging natively. This is what lets us run
+ *    unmodified BIOS firmware (SeaBIOS/coreboot) without emulation.
+ */
+static void vmx_setup_secondary_controls(void)
 {
-	u32 exit_controls[] = {VM_EXIT_SAVE_DBG_CTRL,
-			       VM_EXIT_IA32E_MODE,
-			       VM_EXIT_LOAD_PERF_GLOBAL_CTRL,
-			       VM_EXIT_ACK_INTR_ON_EXIT,
-			       VM_EXIT_SAVE_GUEST_PAT,
-			       VM_EXIT_LOAD_HOST_PAT,
-			       VM_EXIT_SAVE_GUEST_EFER,
-			       VM_EXIT_LOAD_HOST_EFER,
-			       VM_EXIT_SAVE_PREEMPT_TIMER,
-			       VM_EXIT_CLEAR_BNDCFGS,
-			       VM_EXIT_CONCEAL_VMX_PT};
-	u32 exit_controls_processed = (VM_EXIT_SAVE_DBG_CTRL |
-				       VM_EXIT_IA32E_MODE |
-				       VM_EXIT_LOAD_PERF_GLOBAL_CTRL |
-				       VM_EXIT_ACK_INTR_ON_EXIT |
-				       VM_EXIT_SAVE_GUEST_PAT |
-				       VM_EXIT_LOAD_HOST_PAT |
-				       VM_EXIT_SAVE_GUEST_EFER |
-				       VM_EXIT_LOAD_HOST_EFER |
-				       VM_EXIT_SAVE_PREEMPT_TIMER |
-				       VM_EXIT_CLEAR_BNDCFGS |
-				       VM_EXIT_CONCEAL_VMX_PT);
-	u32 vmx_exit_control = 0;
-	u32 i = 0;
-	u32 nr_exit_controls = sizeof(exit_controls)/sizeof(u32);
+	u32 ctl = vmx_adjust_controls("secondary",
+				      SECONDARY_EXEC_ENABLE_EPT
+				      | SECONDARY_EXEC_ENABLE_VPID
+				      | SECONDARY_EXEC_UNRESTRICTED_GUEST,
+				      0,
+				      vmx_secondary_exec_default0,
+				      vmx_secondary_exec_default1);
 
-	/* Set the single settings */
-	vmx_exit_control |= (vmx_vmexit_default1 &
-			     vmx_vmexit_default0);
-	exit_controls_processed &= ~(vmx_vmexit_default1 &
-				     vmx_vmexit_default0);
+	__vmwrite(SECONDARY_VM_EXEC_CONTROL, ctl);
+}
 
-	for (i = 0; i < nr_exit_controls; i++) {
-		if (!(exit_controls[i] & exit_controls_processed))
-			/* one of the single settings. Already set
-			 * in the previous step so skip */
-			continue;
+/*
+ * VM entry controls:
+ *  - Load guest IA32_EFER and IA32_PAT from the VMCS. This gives the
+ *    guest private copies of these MSRs.
+ *  - "IA-32e mode guest" is NOT set here. The guest starts in real mode
+ *    and the bit is managed when the guest enables long mode (CR0.PG
+ *    with EFER.LME set). See vmx_update_long_mode().
+ */
+static u32 vmx_setup_entry_controls(void)
+{
+	u32 ctl = vmx_adjust_controls("vm-entry",
+				      VM_ENTRY_LOAD_GUEST_EFER
+				      | VM_ENTRY_LOAD_GUEST_PAT,
+				      VM_ENTRY_LOAD_DEBUG_CONTROLS,
+				      vmx_vmentry_default0,
+				      vmx_vmentry_default1);
 
-		/* controls that allow 0 or 1 settings */
-		switch(exit_controls[i]) {
-		case VM_EXIT_IA32E_MODE:
-		case VM_EXIT_SAVE_GUEST_PAT:
-		case VM_EXIT_LOAD_HOST_PAT:
-		case VM_EXIT_SAVE_GUEST_EFER:
-		case VM_EXIT_LOAD_HOST_EFER:
-		case VM_EXIT_ACK_INTR_ON_EXIT:
-			vmx_exit_control |= exit_controls[i];
-			break;
-		default:
-			break;
+	ctl &= ~VM_ENTRY_IA32E_MODE;
+	__vmwrite(VM_ENTRY_CONTROLS, ctl);
+
+	return ctl;
+}
+
+/*
+ * VM exit controls:
+ *  - Host is always 64-bit.
+ *  - Save guest EFER/PAT and restore the host values.
+ *  - VM_EXIT_ACK_INTR_ON_EXIT is deliberately NOT set. If it were, the
+ *    processor would acknowledge the external interrupt at exit and the
+ *    host would have to dispatch the vector by hand. Leaving it pending
+ *    in the LAPIC lets the normal host IDT path handle it.
+ */
+static void vmx_setup_exit_controls(void)
+{
+	u32 ctl = vmx_adjust_controls("vm-exit",
+				      VM_EXIT_IA32E_MODE
+				      | VM_EXIT_SAVE_GUEST_EFER
+				      | VM_EXIT_LOAD_HOST_EFER
+				      | VM_EXIT_SAVE_GUEST_PAT
+				      | VM_EXIT_LOAD_HOST_PAT,
+				      VM_EXIT_SAVE_DBG_CTRL,
+				      vmx_vmexit_default0,
+				      vmx_vmexit_default1);
+
+	ctl &= ~VM_EXIT_ACK_INTR_ON_EXIT;
+	__vmwrite(VM_EXIT_CONTROLS, ctl);
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * MSR bitmap and guest MSR switching
+ * ---------------------------------------------------------------------
+ *
+ * The 4K MSR bitmap is split in four 1K quarters (Intel SDM 25.6.9):
+ *   0x000 read  bitmap for MSRs 0x00000000 - 0x00001fff
+ *   0x400 read  bitmap for MSRs 0xc0000000 - 0xc0001fff
+ *   0x800 write bitmap for MSRs 0x00000000 - 0x00001fff
+ *   0xc00 write bitmap for MSRs 0xc0000000 - 0xc0001fff
+ * A set bit means the access causes a VM exit. MSRs outside these
+ * ranges always exit.
+ *
+ * We start with everything intercepted and open up only MSRs whose
+ * guest value is context switched by hardware (VMCS guest area or the
+ * MSR load/store area). Every other MSR is emulated in the exit handler
+ * so that the guest can never modify a real host MSR.
+ */
+#define VMX_MSR_BITMAP_READ	0x1
+#define VMX_MSR_BITMAP_WRITE	0x2
+
+static void vmx_msr_passthrough(struct vcpu_hw_context *context,
+				u32 msr, int type)
+{
+	u8 *bitmap = (u8 *)context->icept_table.msr_table_virt;
+	u32 base;
+
+	if (msr <= 0x1fff) {
+		base = 0x000;
+	} else if (msr >= 0xc0000000 && msr <= 0xc0001fff) {
+		base = 0x400;
+		msr &= 0x1fff;
+	} else {
+		return;
+	}
+
+	if (type & VMX_MSR_BITMAP_READ)
+		bitmap[base + (msr / 8)] &= ~(1 << (msr % 8));
+	if (type & VMX_MSR_BITMAP_WRITE)
+		bitmap[0x800 + base + (msr / 8)] &= ~(1 << (msr % 8));
+}
+
+/*
+ * MSRs which are not part of the VMCS guest-state area but whose
+ * guest value must survive VM exits and host context switches. The
+ * processor loads them from the area on VM entry and stores the guest
+ * values back on VM exit. The host never uses SYSCALL/SWAPGS so it
+ * doesn't need its own values restored.
+ */
+static const u32 vmx_switched_msrs[] = {
+	MSR_STAR,
+	MSR_LSTAR,
+	MSR_CSTAR,
+	MSR_SYSCALL_MASK,
+	MSR_SHADOW_GS_BASE,
+};
+
+static int vmx_setup_msr_area(struct vcpu_hw_context *context)
+{
+	u32 i;
+	virtual_addr_t va;
+
+	va = vmm_host_alloc_pages(1, VMM_MEMORY_FLAGS_NORMAL);
+	if (!va)
+		return VMM_ENOMEM;
+	memset((void *)va, 0, VMM_PAGE_SIZE);
+
+	if (vmm_host_va2pa(va, &context->msr_area_pa) != VMM_OK)
+		return VMM_EFAIL;
+
+	context->msr_area = (struct vmx_msr_entry *)va;
+	context->msr_count = array_size(vmx_switched_msrs);
+
+	for (i = 0; i < context->msr_count; i++) {
+		context->msr_area[i].index = vmx_switched_msrs[i];
+		context->msr_area[i].mbz = 0;
+		context->msr_area[i].data = 0; /* architectural reset value */
+		vmx_msr_passthrough(context, vmx_switched_msrs[i],
+				    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	}
+
+	/* The same area serves both as entry-load and as exit-store list */
+	__vmwrite(VM_ENTRY_MSR_LOAD_ADDR, context->msr_area_pa);
+	__vmwrite(VM_ENTRY_MSR_LOAD_COUNT, context->msr_count);
+	__vmwrite(VM_EXIT_MSR_STORE_ADDR, context->msr_area_pa);
+	__vmwrite(VM_EXIT_MSR_STORE_COUNT, context->msr_count);
+	__vmwrite(VM_EXIT_MSR_LOAD_COUNT, 0);
+
+	return VMM_OK;
+}
+
+/* Read a guest MSR kept in the VM-entry/VM-exit MSR area. */
+int vmx_read_guest_msr(struct vcpu_hw_context *context, u32 msr, u64 *val)
+{
+	unsigned int i;
+
+	for (i = 0; i < context->msr_count; i++) {
+		if (context->msr_area[i].index == msr) {
+			*val = context->msr_area[i].data;
+			return VMM_OK;
 		}
 	}
 
-	/* Initialize VMEntry control */
-	__vmwrite(VM_EXIT_CONTROLS, vmx_exit_control);
+	return VMM_ENOENT;
+}
 
+/* Write a guest MSR kept in the VM-entry/VM-exit MSR area. */
+int vmx_write_guest_msr(struct vcpu_hw_context *context, u32 msr, u64 val)
+{
+	unsigned int i;
+
+	for (i = 0; i < context->msr_count; i++) {
+		if (context->msr_area[i].index == msr) {
+			context->msr_area[i].data = val;
+			return VMM_OK;
+		}
+	}
+
+	return VMM_ENOENT;
 }
 
 int vmx_set_control_params(struct vcpu_hw_context *context)
 {
 	int rc = VMM_OK;
+	/* VPID 0 is reserved for VMX root operation (the host). */
 	u32 vcpu_id = context->assoc_vcpu->subid = 1;
 
-	set_pin_based_exec_controls();
-	set_proc_based_exec_controls();
-	set_vmx_entry_exec_controls();
-	set_vmx_exit_exec_controls();
+	vmx_setup_pin_controls();
+	context->vmx_proc_ctls = vmx_setup_proc_controls();
+	vmx_setup_secondary_controls();
+	context->vmx_entry_ctls = vmx_setup_entry_controls();
+	vmx_setup_exit_controls();
 
-        /* A and B - 4K each */
-	context->icept_table.io_table_phys =
-		cpu_create_vcpu_intercept_table(VMM_SIZE_TO_PAGE(8 << 10),
-						&context->icept_table.io_table_virt);
-
+	/*
+	 * I/O bitmaps are unused (unconditional I/O exiting) but some
+	 * processors still validate the addresses, so point them at the
+	 * per vCPU table allocated by cpu_init_vcpu_hw_context().
+	 */
 	__vmwrite(IO_BITMAP_A, context->icept_table.io_table_phys);
-	__vmwrite(IO_BITMAP_B, context->icept_table.io_table_phys + VMM_PAGE_SIZE);
+	__vmwrite(IO_BITMAP_B, context->icept_table.io_table_phys
+		  + VMM_PAGE_SIZE);
 
-	context->icept_table.msr_table_phys =
-		cpu_create_vcpu_intercept_table(VMM_SIZE_TO_PAGE(4 << 10),
-						&context->icept_table.msr_table_virt);
-
+	/* Intercept every MSR by default, then open the safe ones. */
+	memset((void *)context->icept_table.msr_table_virt, 0xff,
+	       VMM_PAGE_SIZE);
 	__vmwrite(MSR_BITMAP, context->icept_table.msr_table_phys);
+
+	/* Part of the VMCS guest state area: switched by hardware. */
+	vmx_msr_passthrough(context, MSR_FS_BASE,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	vmx_msr_passthrough(context, MSR_GS_BASE,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	vmx_msr_passthrough(context, MSR_IA32_SYSENTER_CS,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	vmx_msr_passthrough(context, MSR_IA32_SYSENTER_ESP,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	vmx_msr_passthrough(context, MSR_IA32_SYSENTER_EIP,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	vmx_msr_passthrough(context, MSR_IA32_CR_PAT,
+			    VMX_MSR_BITMAP_READ | VMX_MSR_BITMAP_WRITE);
+	/* Reading the TSC is harmless (TSC offsetting applies) */
+	vmx_msr_passthrough(context, MSR_IA32_TSC, VMX_MSR_BITMAP_READ);
+
+	if ((rc = vmx_setup_msr_area(context)) != VMM_OK) {
+		X86_DEBUG_LOG(vmcs, LVL_ERR, "MSR area setup failed: %d\n", rc);
+		return rc;
+	}
 
 	/* Set up the VCPU's guest extended page tables */
 	if ((rc = setup_ept(context)) != VMM_OK) {
@@ -686,11 +719,6 @@ int vmx_set_control_params(struct vcpu_hw_context *context)
 	return VMM_OK;
 }
 
-struct xgt_desc {
-	unsigned short size;
-	unsigned long address;
-} __attribute__((packed));
-
 void vmx_save_host_state(struct vcpu_hw_context *context)
 {
 	unsigned long rsp;
@@ -704,248 +732,169 @@ void vmx_save_host_state(struct vcpu_hw_context *context)
 	__vmwrite(HOST_RSP, rsp);
 }
 
-void vmx_disable_intercept_for_msr(struct vcpu_hw_context *context, u32 msr)
+/*
+ * CR0 bits owned by the hypervisor:
+ *  - NE: VMX operation requires CR0.NE=1 in the real CR0. The guest
+ *        (e.g. a BIOS at reset) may want it 0, so it sees a shadow.
+ *  - PG: Paging enable transitions change EFER.LMA and the "IA-32e
+ *        mode guest" entry control, and in PAE mode require the PDPTEs
+ *        to be loaded. We handle those in the CR access exit.
+ * All other bits (PE, CD, NW, WP, TS, ...) are owned by the guest.
+ */
+#define VMX_CR0_HOST_OWNED	(X86_CR0_NE | X86_CR0_PG)
+
+/*
+ * CR4 bits owned by the hypervisor:
+ *  - VMXE: must be 1 while in VMX operation; the guest sees it as 0
+ *          and any attempt to set it raises #GP (we hide VMX in CPUID).
+ */
+#define VMX_CR4_HOST_OWNED	(X86_CR4_VMXE)
+
+/*
+ * Compute the value that has to be put in the real (VMCS) CR0 for a
+ * guest visible CR0 value. The fixed-1 bits are forced on, except for
+ * PE and PG which unrestricted guest mode allows to be 0.
+ */
+u64 vmx_guest_real_cr0(u64 guest_cr0)
 {
-	unsigned long *msr_bitmap = (unsigned long *)context->icept_table.msr_table_virt;
+	u64 fixed0 = vmx_cr0_fixed0 & ~(X86_CR0_PE | X86_CR0_PG);
 
-	/* VMX MSR bitmap supported? */
-	if (msr_bitmap == NULL)
-		return;
-
-	/*
-	 * See Intel PRM Vol. 3, 20.6.9 (MSR-Bitmap Address). Early manuals
-	 * have the write-low and read-high bitmap offsets the wrong way round.
-	 * We can control MSRs 0x00000000-0x00001fff and 0xc0000000-0xc0001fff.
-	 */
-	if (msr <= 0x1fff) {
-		clear_bit(msr, msr_bitmap + 0x000/BYTES_PER_LONG); /* read-low */
-		clear_bit(msr, msr_bitmap + 0x800/BYTES_PER_LONG); /* write-low */
-	} else if ((msr >= 0xc0000000) && (msr <= 0xc0001fff)) {
-		msr &= 0x1fff;
-		clear_bit(msr, msr_bitmap + 0x400/BYTES_PER_LONG); /* read-high */
-		clear_bit(msr, msr_bitmap + 0xc00/BYTES_PER_LONG); /* write-high */
-	}
+	return (guest_cr0 | fixed0) & vmx_cr0_fixed1;
 }
 
-#define GUEST_CRx_FILTER(x, __value)			\
-	({	u64 _v = __value;			\
-		(_v |= vmx_cr##x ##_fixed0);		\
-		(_v &= vmx_cr##x ##_fixed1);		\
-		(_v);					\
-	})
+/* Same as above for CR4 (VMXE is part of CR4 fixed-1 bits). */
+u64 vmx_guest_real_cr4(u64 guest_cr4)
+{
+	return (guest_cr4 | vmx_cr4_fixed0) & vmx_cr4_fixed1;
+}
 
 #define DB_VECTOR                                       1
 #define NMI_VECTOR                                      2
 #define PF_VECTOR                                       14
 #define AC_VECTOR                                       17
 
-typedef union {
-	struct {
-		u32 ureserved:19;
-		u32 avl:1;
-		u32 res:4;
-		u32 present:1;
-		u32 dpl:2;
-		u32 dtype:1;
-		u32 stype:4;
-	} bits;
-	u32 val;
-} guest_ar_t;
-
+/*
+ * Put the vCPU in the architectural power-on/RESET state
+ * (Intel SDM Vol. 3A, Table 10-1 "IA-32 Processor States Following
+ * Power-up, Reset, or INIT").
+ *
+ * The first instruction is fetched from CS.base + RIP = 0xFFFFFFF0.
+ * The guest address space maps the BIOS image both just below 1MiB
+ * and as an alias just below 4GiB, exactly like a real chipset.
+ */
 void vmx_set_vm_to_powerup_state(struct vcpu_hw_context *context)
 {
-	/* Control registers */
-	__vmwrite(GUEST_CR0, (GUEST_CRx_FILTER(0, (X86_CR0_ET | X86_CR0_CD | X86_CR0_NW)) & ~(X86_CR0_PE | X86_CR0_PG)));
+	/* CR0 = 0x60000010: CD, NW and ET set; protection and paging off */
+	context->vmx_cr0_shadow = X86_CR0_ET | X86_CR0_CD | X86_CR0_NW;
+	context->vmx_cr4_shadow = 0;
+
+	__vmwrite(GUEST_CR0, vmx_guest_real_cr0(context->vmx_cr0_shadow));
+	__vmwrite(CR0_GUEST_HOST_MASK, VMX_CR0_HOST_OWNED);
+	__vmwrite(CR0_READ_SHADOW, context->vmx_cr0_shadow);
+
 	__vmwrite(GUEST_CR3, 0);
-	__vmwrite(GUEST_CR4, GUEST_CRx_FILTER(4, 0));
 
-	/* Guest segment bases. */
-	__vmwrite(GUEST_ES_BASE, 0);
-	__vmwrite(GUEST_ES_LIMIT, 0xFFFF);
-	__vmwrite(GUEST_ES_AR_BYTES, 0x93);
-	__vmwrite(GUEST_ES_SELECTOR, 0);
-
-	__vmwrite(GUEST_SS_BASE, 0);
-	__vmwrite(GUEST_SS_LIMIT, 0);
-	__vmwrite(GUEST_SS_AR_BYTES, 0x93);
-	__vmwrite(GUEST_SS_SELECTOR, 0);
-
-	__vmwrite(GUEST_DS_BASE, 0);
-	__vmwrite(GUEST_DS_LIMIT, 0xFFFF);
-	__vmwrite(GUEST_DS_AR_BYTES, 0x93);
-	__vmwrite(GUEST_DS_SELECTOR, 0);
-
-	__vmwrite(GUEST_FS_BASE, 0);
-	__vmwrite(GUEST_FS_LIMIT, 0xFFFF);
-	__vmwrite(GUEST_FS_AR_BYTES, 0x93);
-	__vmwrite(GUEST_FS_SELECTOR, 0);
-
-	__vmwrite(GUEST_GS_BASE, 0);
-	__vmwrite(GUEST_GS_LIMIT, 0xFFFF);
-	__vmwrite(GUEST_GS_AR_BYTES, 0x93);
-	__vmwrite(GUEST_GS_SELECTOR, 0);
+	__vmwrite(GUEST_CR4, vmx_guest_real_cr4(context->vmx_cr4_shadow));
+	__vmwrite(CR4_GUEST_HOST_MASK, VMX_CR4_HOST_OWNED);
+	__vmwrite(CR4_READ_SHADOW, context->vmx_cr4_shadow);
 
 	/*
-	 * Make the CS.RIP point to 0xFFFF0. The reset vector. The Bios seems
-	 * to be linked in a fashion that the reset vectors lies at0x3fff0.
-	 * The guest physical address will be 0xFFFF0 when the first page fault
-	 * happens in paged real mode. Hence, the the bios is loaded at 0xc0c0000
-	 * so that 0xc0c0000 + 0x3fff0 becomes 0xc0ffff0 => The host physical
-	 * for reset vector. Everything else then just falls in place.
+	 * Data segments: selector 0, base 0, limit 64K, read/write data
+	 * segment, accessed, present (access rights 0x93).
 	 */
-	__vmwrite(GUEST_CS_BASE, 0);
+#define VMX_RESET_DATA_SEG(seg)					\
+	do {							\
+		__vmwrite(GUEST_##seg##_SELECTOR, 0);		\
+		__vmwrite(GUEST_##seg##_BASE, 0);		\
+		__vmwrite(GUEST_##seg##_LIMIT, 0xFFFF);		\
+		__vmwrite(GUEST_##seg##_AR_BYTES, 0x93);	\
+	} while (0)
+
+	VMX_RESET_DATA_SEG(ES);
+	VMX_RESET_DATA_SEG(SS);
+	VMX_RESET_DATA_SEG(DS);
+	VMX_RESET_DATA_SEG(FS);
+	VMX_RESET_DATA_SEG(GS);
+#undef VMX_RESET_DATA_SEG
+
+	/*
+	 * Code segment: selector 0xF000 but base 0xFFFF0000 (the hidden
+	 * base doesn't match selector << 4 until the first far jump),
+	 * limit 64K, execute/read code segment, accessed, present (0x9b).
+	 */
+	__vmwrite(GUEST_CS_SELECTOR, 0xF000);
+	__vmwrite(GUEST_CS_BASE, 0xFFFF0000UL);
 	__vmwrite(GUEST_CS_LIMIT, 0xFFFF);
-	__vmwrite(GUEST_CS_AR_BYTES, 0x93);
-	__vmwrite(GUEST_CS_SELECTOR, 0x0);
+	__vmwrite(GUEST_CS_AR_BYTES, 0x9b);
 
-	/* Initial state */
-	__vmwrite(GUEST_RSP, 0x0);
-	__vmwrite(GUEST_RFLAGS, 0x2);
 	__vmwrite(GUEST_RIP, 0xFFF0);
+	__vmwrite(GUEST_RSP, 0x0);
+	__vmwrite(GUEST_RFLAGS, 0x2); /* bit 1 is reserved and always 1 */
 
-	/* Guest IDT. */
+	/* Guest IDT and GDT: base 0, limit 0xFFFF */
 	__vmwrite(GUEST_IDTR_BASE, 0);
 	__vmwrite(GUEST_IDTR_LIMIT, 0xFFFF);
-
-	/* Guest GDT. */
 	__vmwrite(GUEST_GDTR_BASE, 0);
 	__vmwrite(GUEST_GDTR_LIMIT, 0xFFFF);
 
-	/* Guest LDT. */
-	__vmwrite(GUEST_LDTR_AR_BYTES, 0x82); /* LDT */
+	/* LDTR: present, type LDT (0x82) */
 	__vmwrite(GUEST_LDTR_SELECTOR, 0);
 	__vmwrite(GUEST_LDTR_BASE, 0);
 	__vmwrite(GUEST_LDTR_LIMIT, 0xFFFF);
+	__vmwrite(GUEST_LDTR_AR_BYTES, 0x82);
 
-	/* Guest TSS. */
+	/* TR: present, busy 32-bit TSS (0x8b) as VM entry requires */
 	__vmwrite(GUEST_TR_SELECTOR, 0);
-	__vmwrite(GUEST_TR_AR_BYTES, 0x8b); /* 32-bit TSS (busy) */
 	__vmwrite(GUEST_TR_BASE, 0);
 	__vmwrite(GUEST_TR_LIMIT, 0xFFFF);
+	__vmwrite(GUEST_TR_AR_BYTES, 0x8b);
 
+	/* Guest private MSRs switched through the VMCS */
 	__vmwrite(GUEST_IA32_EFER, 0);
+	__vmwrite(GUEST_IA32_PAT, MSR_IA32_CR_PAT_RESET);
 	__vmwrite(GUEST_SYSENTER_CS, 0);
 	__vmwrite(GUEST_SYSENTER_EIP, 0);
 	__vmwrite(GUEST_SYSENTER_ESP, 0);
+	__vmwrite(GUEST_IA32_DEBUGCTL, 0);
+	__vmwrite(GUEST_DR7, 0x00000400);
 
 	__vmwrite(GUEST_INTERRUPTIBILITY_INFO, 0);
-	__vmwrite(GUEST_DR7, 0x00000400);
-	__vmwrite(GUEST_IA32_DEBUGCTL, 0);
+	__vmwrite(GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
+	__vmwrite(GUEST_PENDING_DBG_EXCEPTIONS, 0);
 	__vmwrite(VMCS_LINK_POINTER, ~0UL);
 
-	__vmwrite(EXCEPTION_BITMAP, (1 << DB_VECTOR) | (1 << AC_VECTOR));
-	__vmwrite(GUEST_PENDING_DBG_EXCEPTIONS, 0);
-
-	/* MSR intercepts. */
-	__vmwrite(VM_EXIT_MSR_LOAD_COUNT, 0);
-	__vmwrite(VM_EXIT_MSR_STORE_COUNT, 0);
-	__vmwrite(VM_ENTRY_MSR_LOAD_COUNT, 0);
-
-	__vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
-
-	__vmwrite(CR0_GUEST_HOST_MASK, 0UL);
-	__vmwrite(CR0_READ_SHADOW, 0UL);
-	__vmwrite(CR4_GUEST_HOST_MASK, ~0UL);
+	/*
+	 * No guest exceptions are intercepted. With EPT the guest handles
+	 * all of its page faults itself and everything else is the
+	 * guest's business as well.
+	 */
+	__vmwrite(EXCEPTION_BITMAP, 0);
 	__vmwrite(PAGE_FAULT_ERROR_CODE_MASK, 0);
 	__vmwrite(PAGE_FAULT_ERROR_CODE_MATCH, 0);
 	__vmwrite(CR3_TARGET_COUNT, 0);
-	__vmwrite(GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
-	__vmwrite(GUEST_IA32_PAT, 0);
 
-	context->g_cr0 = (X86_CR0_ET | X86_CR0_CD | X86_CR0_NW);
+	/* Nothing to inject */
+	__vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
+
+	/* No TSC offset: guest TSC == host TSC */
+	__vmwrite(TSC_OFFSET, 0);
+
+	/*
+	 * EDX holds the processor signature after reset. Firmware uses it
+	 * to identify the CPU family/model/stepping.
+	 */
+	memset(context->g_regs, 0, sizeof(context->g_regs));
+	{
+		u32 a, b, c, d;
+		cpuid(1, &a, &b, &c, &d);
+		context->g_regs[GUEST_REGS_RDX] = a;
+	}
+
+	context->g_cr0 = context->vmx_cr0_shadow;
 	context->g_cr1 = context->g_cr2 = context->g_cr3 = 0;
-
-	vmcs_dump(context);
-}
-
-int vmx_read_guest_msr(struct vcpu_hw_context *context, u32 msr, u64 *val)
-{
-	unsigned int i, msr_count = context->msr_count;
-	const struct vmx_msr_entry *msr_area = context->msr_area;
-
-	for ( i = 0; i < msr_count; i++ ) {
-		if ( msr_area[i].index == msr ) {
-			*val = msr_area[i].data;
-			return 0;
-		}
-	}
-
-	return -1;
-}
-
-int vmx_write_guest_msr(struct vcpu_hw_context *context, u32 msr, u64 val)
-{
-	unsigned int i, msr_count = context->msr_count;
-	struct vmx_msr_entry *msr_area = context->msr_area;
-
-	for ( i = 0; i < msr_count; i++ ) {
-		if ( msr_area[i].index == msr ) {
-			msr_area[i].data = val;
-			return 0;
-		}
-	}
-
-	return -1;
-}
-
-int vmx_add_guest_msr(struct vcpu_hw_context *context, u32 msr)
-{
-	unsigned int i, msr_count = context->msr_count;
-	struct vmx_msr_entry *msr_area = context->msr_area;
-
-	if ( msr_area == NULL ) {
-		if ( (msr_area = (struct vmx_msr_entry *)vmm_host_alloc_pages(1, 1)) == NULL )
-			return -2;
-		context->msr_area = msr_area;
-		__vmwrite(VM_EXIT_MSR_STORE_ADDR, (u64)msr_area);
-		__vmwrite(VM_ENTRY_MSR_LOAD_ADDR, (u64)msr_area);
-	}
-
-	for ( i = 0; i < msr_count; i++ )
-		if ( msr_area[i].index == msr )
-			return 0;
-
-	if ( msr_count == (PAGE_SIZE / sizeof(struct vmx_msr_entry)) )
-		return -1;
-
-	msr_area[msr_count].index = msr;
-	msr_area[msr_count].mbz   = 0;
-	msr_area[msr_count].data  = 0;
-	context->msr_count = ++msr_count;
-	__vmwrite(VM_EXIT_MSR_STORE_COUNT, msr_count);
-	__vmwrite(VM_ENTRY_MSR_LOAD_COUNT, msr_count);
-
-	return 0;
-}
-
-int vmx_add_host_load_msr(struct vcpu_hw_context *context, u32 msr)
-{
-	unsigned int i, msr_count = context->host_msr_count;
-	struct vmx_msr_entry *msr_area = context->host_msr_area;
-
-	if (msr_area == NULL) {
-		if ((msr_area = (struct vmx_msr_entry *)vmm_host_alloc_pages(1,
-									     VMM_MEMORY_FLAGS_IO))
-		    == NULL )
-			return VMM_ENOMEM;
-		context->host_msr_area = msr_area;
-		__vmwrite(VM_EXIT_MSR_LOAD_ADDR, (u64)msr_area);
-	}
-
-	for ( i = 0; i < msr_count; i++ )
-		if ( msr_area[i].index == msr )
-			return 0;
-
-	if ( msr_count == (PAGE_SIZE / sizeof(struct vmx_msr_entry)) )
-		return -1;
-
-	msr_area[msr_count].index = msr;
-	msr_area[msr_count].mbz   = 0;
-	msr_area[msr_count].data = cpu_read_msr(msr);
-	context->host_msr_count = ++msr_count;
-	__vmwrite(VM_EXIT_MSR_LOAD_COUNT, msr_count);
-
-	return 0;
+	context->g_cr4 = 0;
+	context->g_cr8 = 0;
+	context->g_efer = 0;
 }
 
 static void __unused vmx_dump_sel(char *name, u32 selector)

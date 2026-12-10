@@ -121,8 +121,31 @@ struct vcpu_hw_context {
 	struct vcpu_intercept_table icept_table;
 
 	/* Intel VMX only */
+
+	/*
+	 * Guest visible ("shadow") values of CR0 and CR4. Bits that are
+	 * set in the CR0/CR4 guest/host masks are owned by the hypervisor:
+	 * the guest reads them from the read shadow and any write that
+	 * changes them causes a CR-access VM exit. We keep the full guest
+	 * view here so that exit handlers can reason about guest mode.
+	 */
+	u64 vmx_cr0_shadow;
+	u64 vmx_cr4_shadow;
+
+	/* Cached copies of the dynamically changing execution controls. */
+	u32 vmx_proc_ctls;	/**< Primary processor based controls */
+	u32 vmx_entry_ctls;	/**< VM-entry controls (IA-32e mode guest) */
+
+	/*
+	 * VM-entry MSR-load / VM-exit MSR-store area. Holds guest values of
+	 * MSRs which are not part of the VMCS guest state area (syscall MSRs
+	 * and KERNEL_GS_BASE). The processor loads them on every VM entry
+	 * and stores them back on every VM exit.
+	 */
 	unsigned int		msr_count;
 	struct vmx_msr_entry	*msr_area;
+	physical_addr_t		msr_area_pa;
+
 
 	unsigned int		host_msr_count;
 	struct vmx_msr_entry	*host_msr_area;
