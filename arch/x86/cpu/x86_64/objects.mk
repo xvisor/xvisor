@@ -23,7 +23,7 @@
 # */
 GCCMAJ=$(shell if [ `gcc --version | grep ^gcc | sed 's/^.* //g' | cut -f1 -d '.'`  -gt 4 ]; then echo true; fi)
 
-cpu-cflags +=-finline-functions -O0 -mcmodel=large
+cpu-cflags +=-finline-functions -O0 -mcmodel=large -mno-red-zone -mgeneral-regs-only
 cpu-cppflags +=-DCPU_TEXT_LMA=${CONFIG_VAPOOL_ALIGN_MB}
 
 ifeq ($(GCCMAJ),true)
