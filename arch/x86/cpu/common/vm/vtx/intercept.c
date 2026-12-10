@@ -758,6 +758,75 @@ static void vmx_port_write(struct vcpu_hw_context *context, u32 port,
 					   size, VMM_DEVEMU_NATIVE_ENDIAN);
 }
 
+/*
+ * String I/O (INS/OUTS, optionally REP prefixed). The processor gives
+ * us the linear address of the first element; the address size and the
+ * direction flag tell how RSI/RDI and RCX evolve.
+ */
+static int vmx_handle_string_io(struct vcpu_hw_context *context,
+				u32 port, u32 size, bool in, bool rep)
+{
+	u64 instr_info = vmr(VMX_INSTRUCTION_INFO);
+	u64 lin = vmr(GUEST_LINEAR_ADDRESS);
+	bool df = !!(vmr(GUEST_RFLAGS) & X86_EFLAGS_DF);
+	int idx_reg = in ? GUEST_REGS_RDI : GUEST_REGS_RSI;
+	u64 addr_mask, count, idx, rcx;
+	u32 val;
+	s64 step;
+
+	/* Address size: bits 9:7 of the instruction info (0:16 1:32 2:64) */
+	switch ((instr_info >> 7) & 0x7) {
+	case 0:
+		addr_mask = 0xffffULL;
+		break;
+	case 1:
+		addr_mask = 0xffffffffULL;
+		break;
+	default:
+		addr_mask = ~0ULL;
+		break;
+	}
+
+	rcx = context->g_regs[GUEST_REGS_RCX];
+	count = rep ? (rcx & addr_mask) : 1;
+	step = df ? -(s64)size : (s64)size;
+	idx = context->g_regs[idx_reg];
+
+	for (; count; count--) {
+		if (in) {
+			val = vmx_port_read(context, port, size);
+			if (vmx_write_guest_linear(context, lin, &val, size))
+				goto fault;
+		} else {
+			val = 0;
+			if (vmx_read_guest_linear(context, lin, &val, size))
+				goto fault;
+			vmx_port_write(context, port, size, val);
+		}
+
+		lin += step;
+		idx = (idx & ~addr_mask) | ((idx + step) & addr_mask);
+		if (rep)
+			rcx = (rcx & ~addr_mask) | ((rcx - 1) & addr_mask);
+	}
+
+	context->g_regs[idx_reg] = idx;
+	context->g_regs[GUEST_REGS_RCX] = rcx;
+	vmx_skip_instruction(context);
+
+	return VMM_OK;
+
+fault:
+	/* Memory operand not reachable; commit progress and fault */
+	context->g_regs[idx_reg] = idx;
+	context->g_regs[GUEST_REGS_RCX] = rcx;
+	vmm_printf("%s: string I/O to unmapped linear 0x%"PRIx64"\n",
+		   context->assoc_vcpu->name, lin);
+	vmx_inject_gp(context);
+
+	return VMM_OK;
+}
+
 static int vmx_handle_io_instruction_exit(struct vcpu_hw_context *context)
 {
 	vmx_io_exit_qualification_t ioe;
@@ -768,11 +837,10 @@ static int vmx_handle_io_instruction_exit(struct vcpu_hw_context *context)
 	size = ioe.bits.io_size + 1;	/* encoded as size - 1 */
 	port = ioe.bits.port;
 
-	if (ioe.bits.str_inst) {
-		X86_DEBUG_LOG(vtx_intercept, LVL_ERR,
-			      "String I/O on port 0x%x not supported\n", port);
-		return VMM_EFAIL;
-	}
+	if (ioe.bits.str_inst)
+		return vmx_handle_string_io(context, port, size,
+					    ioe.bits.direction,
+					    ioe.bits.rep_prefix);
 
 	rax = context->g_regs[GUEST_REGS_RAX];
 
@@ -807,7 +875,7 @@ static int vmx_handle_io_instruction_exit(struct vcpu_hw_context *context)
 
 /*
  * ---------------------------------------------------------------------
- * EPT violations: lazy guest memory mapping
+ * EPT violations: lazy guest memory mapping and MMIO
  * ---------------------------------------------------------------------
  */
 
@@ -884,11 +952,18 @@ static int vmx_handle_ept_violation(struct vcpu_hw_context *context)
 		return rc;
 	}
 
-	/* Emulated device memory is not supported yet */
-	X86_DEBUG_LOG(vtx_intercept, LVL_ERR,
-		      "Guest access to unbacked GPA 0x%"PRIPADDR"\n", gpa);
+	/*
+	 * Emulated device memory, or nothing at all at this address. Both
+	 * go through the instruction emulator; absent memory reads as
+	 * all ones and ignores writes.
+	 */
+	rc = vmx_emulate_mmio(context, gpa);
+	if (rc != VMM_OK)
+		X86_DEBUG_LOG(vtx_intercept, LVL_ERR,
+			      "MMIO emulation failed at GPA 0x%"PRIPADDR
+			      " qual 0x%"PRIx64"\n", gpa, VMX_GUEST_EQ(context));
 
-	return VMM_EFAIL;
+	return rc;
 }
 
 /*
