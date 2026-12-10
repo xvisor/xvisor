@@ -1,6 +1,10 @@
 Booting x86_64 images on Qemu
 -----------------------------
 
+NOTE: To boot a Linux guest (SeaBIOS -> Limine -> Linux) on an Intel host
+with VT-x, follow docs/x86/Booting-Linux-Guest.txt. Section C below
+describes the older flow with a patched SeaBIOS on AMD SVM.
+
 A. What is needed?
    It is required that you have a machine with grub2. Any
    latest Linux distro should have it. Compiling and installing
@@ -45,6 +49,10 @@ B. Steps to build a bootable image of Xvisor
 
    7. Boot the image
       # qemu-system-x86_64 -cpu qemu64,+svm,vendor=AuthenticAMD -cdrom bootable.iso -hda xvisor-x86.disk -m 1024M -boot d -s -serial stdio
+
+   Steps 3 to 7 are optional: vmm.bin is a multiboot image, so QEMU can
+   also boot it directly. On an Intel host with nested VT-x:
+      # qemu-system-x86_64 -enable-kvm -cpu host -m 1024M -kernel build/vmm.bin -append "earlyprint=serial@0 console=serial@0" -hda xvisor-hd.disk -serial stdio
 
 C. Preparing to Boot Guest:
    To run guest, we will need two things. One: a guest image (seabios right now) and two: A disk image which qemu can export as IDE.

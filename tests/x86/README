@@ -26,29 +26,25 @@ Now, the disk can be unmounted and the loopback device be detached.
 
 2. Booting Linux in a PC guest (SeaBIOS -> Limine -> Linux)
 
-tests/x86/pc-guest.dts describes a PC guest with 256MiB of RAM, the
-legacy PC devices (PIC, PIT, CMOS, i8042, two UARTs), an i440FX host
-bridge and a virtio block device backed by the host disk partition
-hda1, i.e. the first partition of the second IDE disk given to QEMU.
+The step by step guide is docs/x86/Booting-Linux-Guest.txt. The files it
+uses live here:
 
-Build SeaBIOS with tests/x86/bios/configs/seabios-debug.config. It
-logs to the debug console port 0x402, which Xvisor prints on its own
-console. Then prepare the Xvisor disk as described above, plus:
-	$ dtc -q -I dts -O dtb -o <mountpoint>/guests/pc-guest.dtb ./tests/x86/pc-guest.dts
-	$ cp <seabiosdir>/out/bios.bin <mountpoint>/guests/common/bios-debug.bin
-	$ cp tests/x86/xscripts/pc_guest.xscript <mountpoint>/guests/pc_guest.xscript
+	pc-guest.dts			Guest device tree: a uniprocessor PC
+					with legacy devices, i440FX and a
+					virtio disk backed by host disk hda1.
+	xscripts/pc_guest.xscript	Creates guest0, loads SeaBIOS below
+					1MiB and below 4GiB and starts it.
+					Copy it to /system/init/startup on the
+					Xvisor disk to run it at boot.
+	bios/configs/seabios-debug.config
+					SeaBIOS (rel-1.17.0) configuration with
+					the debug log on port 0x402.
+	os/configs/limine.conf		Limine configuration booting vmlinuz
+					with initramfs.img from the guest disk.
 
-The guest disk needs an MBR with a FAT16 partition holding Limine
-(installed for BIOS boot), limine.conf from tests/x86/os/configs, a
-kernel named vmlinuz and an initramfs named initramfs.img. Limine
-rejects very small FAT32 volumes, hence FAT16.
-
-Run Xvisor with both disks attached:
+Quick start, with both disks prepared as described in the guide:
 	$ qemu-system-x86_64 -enable-kvm -cpu host -m 1024M \
 		-kernel build/vmm.bin -append "earlyprint=serial@0 console=serial@0" \
 		-drive file=xvisor-hd.disk,format=raw,if=ide,index=0 \
 		-drive file=guest.disk,format=raw,if=ide,index=1 \
 		-display none -serial stdio
-
-and run the script from the Xvisor prompt:
-	XVisor# vfs run /guests/pc_guest.xscript
