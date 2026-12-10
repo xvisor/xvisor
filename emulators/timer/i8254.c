@@ -385,9 +385,16 @@ static void pit_irq_timer_update(pit_channel_state_t *s, s64 current_time)
 #endif
 	s->next_transition_time = expire_time;
 	if (expire_time != -1) {
+		/*
+		 * vmm_timer_event_start() takes a delay relative to now,
+		 * while expire_time is an absolute timestamp.
+		 */
+		s64 now = vmm_timer_timestamp();
+
 		vmm_timer_event_stop(&s->irq_timer);
 		vmm_timer_event_start(&s->irq_timer,
-				      (expire_time - s->count_load_time));
+				      (expire_time > now) ?
+				      (expire_time - now) : 0);
 	} else {
 		vmm_timer_event_stop(&s->irq_timer);
 	}
