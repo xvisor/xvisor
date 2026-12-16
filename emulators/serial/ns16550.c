@@ -330,16 +330,22 @@ static void __ns16550_update_irq(struct ns16550_state *s)
 {
 	u8 iir = 0;
 
+	/*
+	 * The FIFO reset bits live in the FCR and clear themselves. (They
+	 * used to be tested in the LCR, where bit 1 is part of the word
+	 * length: with 8-bit characters every register access flushed
+	 * the receive FIFO and changed the LCR the guest reads back.)
+	 */
 	/* Handle clear rx */
-	if (s->lcr & UART_FCR_CLEAR_RCVR) {
-		s->lcr &= ~UART_FCR_CLEAR_RCVR;
+	if (s->fcr & UART_FCR_CLEAR_RCVR) {
+		s->fcr &= ~UART_FCR_CLEAR_RCVR;
 		fifo_clear(s->recv_fifo);
 		s->lsr &= ~UART_LSR_DR;
 	}
 
 	/* Handle clear tx */
-	if (s->lcr & UART_FCR_CLEAR_XMIT) {
-		s->lcr &= ~UART_FCR_CLEAR_XMIT;
+	if (s->fcr & UART_FCR_CLEAR_XMIT) {
+		s->fcr &= ~UART_FCR_CLEAR_XMIT;
 		fifo_clear(s->xmit_fifo);
 		s->lsr |= UART_LSR_TEMT | UART_LSR_THRE;
 	}
