@@ -143,6 +143,9 @@ void trace_timer_irq(u64 tsc, u64 cc, u64 init) {}
 #define NR_IOAPIC			8
 #define NR_IOAPIC_IRQ			24
 
+/* Shortest one-shot delay the LAPIC timer is asked to do (10us) */
+#define LAPIC_TIMER_MIN_DELTA_NS	10000ULL
+
 /* FIXME: SMP */
 DEFINE_PER_CPU(struct cpu_lapic, lapic);
 struct cpu_ioapic io_apic[NR_IOAPIC];
@@ -777,7 +780,18 @@ int __cpuinit lapic_clockchip_init(void)
 				   NSEC_PER_SEC,
 				   (cc_khz * 1000),
 				   5);
-	lapic_sys_timer.clkchip.min_delta_ns = 10000000;
+	/*
+	 * The core clamps every one-shot event to at least min_delta_ns
+	 * from now. This used to be 10ms, which rounded every host timer
+	 * event up to the next 10ms: guest timer emulation fell far behind
+	 * (the i8254's two transitions per period, 838ns apart, came out
+	 * 10ms apart and a HZ=100 guest saw about a third of its ticks).
+	 * The LAPIC timer can do far better; keep a 10us floor so a near
+	 * expiry cannot turn into an interrupt storm when we run nested.
+	 */
+	lapic_sys_timer.clkchip.min_delta_ns =
+		max_t(u64, vmm_clockchip_delta2ns(0xF, &lapic_sys_timer.clkchip),
+		      LAPIC_TIMER_MIN_DELTA_NS);
 	lapic_sys_timer.clkchip.max_delta_ns =
 		vmm_clockchip_delta2ns(0x7FFFFFFFUL,
 				       &lapic_sys_timer.clkchip);
