@@ -1071,10 +1071,16 @@ static int vmx_handle_hlt(struct vcpu_hw_context *context)
 		 * Halted with interrupts disabled: only NMI/INIT/reset can
 		 * wake the processor. Guests do this to stop for good
 		 * (panic, power off without ACPI).
+		 *
+		 * We emulate neither of those wake-ups, so the guest has
+		 * stopped for good. Halt it like a powered-off machine
+		 * rather than failing the exit, which dumps the whole VMCS
+		 * and looks like a hypervisor crash.
 		 */
-		vmm_printf("%s: halted with interrupts disabled\n",
-			   vcpu->name);
-		return VMM_EFAIL;
+		vmm_printf("%s: %s stopped (halted with interrupts disabled)\n",
+			   vcpu->name, vcpu->guest->name);
+		vmm_manager_guest_halt(vcpu->guest);
+		return VMM_OK;
 	}
 
 	/*
