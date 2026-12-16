@@ -41,6 +41,9 @@ uses live here:
 					the debug log on port 0x402.
 	os/configs/limine.conf		Limine configuration booting vmlinuz
 					with initramfs.img from the guest disk.
+	os/mk-alpine-disk.sh		Builds an Alpine Linux guest disk that
+					boots to a login prompt on ttyS0 (see
+					section J of the guide).
 
 Quick start, with both disks prepared as described in the guide:
 	$ qemu-system-x86_64 -enable-kvm -cpu host -m 1024M \
