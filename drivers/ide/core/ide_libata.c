@@ -424,64 +424,97 @@ static int ide_atapi_read(struct ide_drive *drive, u32 lba,
 	return VMM_OK;
 }
 
+/*
+ * The ATA sector count register is 8 bits wide (16 with LBA48, whose
+ * high byte we always program as 0), and a count of 0 means 256 in
+ * LBA28 mode but 65536 in LBA48 mode. Larger requests used to be passed
+ * straight to the drive with their count truncated: the drive moved
+ * fewer sectors than the PIO loop, and the request still completed
+ * successfully. Guests issue writes of up to ~1000 sectors (virtio-blk
+ * offers 126 segments), so the tail of large writes was silently lost.
+ * Split every request into commands of at most this many sectors.
+ */
+#define IDE_MAX_SECTS_PER_CMD	255
+
 u32 ide_write_sectors(struct ide_drive *drive,
 		      u64 lba, u32 numsects, const void *buffer)
 {
+	u32 done = 0, n;
+	u8 err;
+
 	/* Check if the drive presents: */
 	if (drive->drive > 3 || drive->present == 0)
 		return 0;
 
 	/* Check if inputs are valid: */
-	else if (((lba + numsects) > drive->size) &&
-		 (drive->type == IDE_ATA))
+	if (((lba + numsects) > drive->size) && (drive->type == IDE_ATA))
 		return 0;
 
-	/* Read in PIO Mode through Polling & IRQs: */
-	else {
-		u8 err = 1; /* Device Fault */
-		if (drive->type == IDE_ATA)
-			err = ide_ata_access(drive, ATA_WRITE, FALSE,
-					     lba, numsects, (void *)buffer);
+	if (drive->type != IDE_ATA)
+		return 0;
 
+	while (done < numsects) {
+		n = numsects - done;
+		if (n > IDE_MAX_SECTS_PER_CMD)
+			n = IDE_MAX_SECTS_PER_CMD;
+		err = ide_ata_access(drive, ATA_WRITE, FALSE, lba + done, n,
+				     (u8 *)buffer + (size_t)done * 512);
 		if (err) {
 			ide_print_error(drive, err);
-			return 0;
+			return done;
 		}
-		return numsects;
+		done += n;
 	}
 
-	return numsects;
+	return done;
 }
 VMM_EXPORT_SYMBOL_GPL(ide_write_sectors);
 
 u32 ide_read_sectors(struct ide_drive *drive,
 		     u64 lba, u32 numsects, void *buffer)
 {
-	int i;
+	u32 done = 0, n;
+	u8 err;
 
 	/* Check if the drive presents: */
 	if (drive->drive > 3 || drive->present == 0)
 		return 0;
 
 	/* Check if inputs are valid: */
-	else if (((lba + numsects) > drive->size) &&
-		 (drive->type == IDE_ATA))
+	if (((lba + numsects) > drive->size) && (drive->type == IDE_ATA))
 		return 0;
 
-	/* Read in PIO Mode through Polling & IRQs: */
-	else {
-		u8 err = 1; /* Device Fault */
-		if (drive->type == IDE_ATA)
-			err = ide_ata_access(drive, ATA_READ, FALSE,
-					     lba, numsects, buffer);
-		else if (drive->type == IDE_ATAPI)
-			for (i = 0; i < numsects; i++)
-				err = ide_atapi_read(drive, lba+i, 1, buffer);
-
-		ide_print_error(drive, err);
+	if (drive->type == IDE_ATAPI) {
+		for (done = 0; done < numsects; done++) {
+			err = ide_atapi_read(drive, lba + done, 1,
+					     (u8 *)buffer + (size_t)done * 2048);
+			if (err) {
+				ide_print_error(drive, err);
+				break;
+			}
+		}
+		return done;
 	}
 
-	return numsects;
+	/*
+	 * Read in PIO mode, in commands the sector count register can
+	 * express (see IDE_MAX_SECTS_PER_CMD). Report only what was really
+	 * read, so a failed read is not mistaken for a successful one.
+	 */
+	while (done < numsects) {
+		n = numsects - done;
+		if (n > IDE_MAX_SECTS_PER_CMD)
+			n = IDE_MAX_SECTS_PER_CMD;
+		err = ide_ata_access(drive, ATA_READ, FALSE, lba + done, n,
+				     (u8 *)buffer + (size_t)done * 512);
+		if (err) {
+			ide_print_error(drive, err);
+			return done;
+		}
+		done += n;
+	}
+
+	return done;
 }
 VMM_EXPORT_SYMBOL_GPL(ide_read_sectors);
 
