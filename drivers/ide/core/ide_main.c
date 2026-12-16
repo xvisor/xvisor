@@ -322,8 +322,16 @@ int ide_add_drive(struct ide_drive *drive)
 
 	vmm_snprintf(name, 32, "%s",
 		     drive_names[drive->channel->id][drive->drive]);
+	/*
+	 * Run the I/O thread above guest vCPUs. Guest firmware (SeaBIOS)
+	 * busy-waits for each disk request without a VM exit; at the same
+	 * priority this thread only got the CPU once the vCPU's time slice
+	 * ran out, so every BIOS disk read cost a whole time slice. One
+	 * level higher, a new request preempts the vCPU right away and the
+	 * vCPU gets the CPU back as soon as this thread sleeps again.
+	 */
 	drive->io_thread = vmm_threads_create(name, ide_io_thread, drive,
-					      VMM_THREAD_DEF_PRIORITY,
+					      VMM_THREAD_DEF_PRIORITY + 1,
 					      VMM_THREAD_DEF_TIME_SLICE);
 	if (!drive->io_thread) {
 		vmm_mutex_unlock(&ide_drive_list_mutex);
