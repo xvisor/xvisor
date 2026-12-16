@@ -41,6 +41,9 @@ DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(x86_vcpu, X86_DEBUG_LOG_LVL_INFO);
 
 void arch_vcpu_emergency_shutdown(struct vcpu_hw_context *context);
 
+/* CPUID.1:EBX[31:16] = initial APIC ID and logical processor count */
+#define CPUID_LEAF1_EBX_CPU_MASK	0xffff0000U
+
 static void init_vcpu_capabilities(struct vmm_vcpu *vcpu)
 {
 	u32 funcs, b, c, d;
@@ -71,28 +74,36 @@ static void init_vcpu_capabilities(struct vmm_vcpu *vcpu)
 			cpuid(CPUID_BASE_FEATURES, &func_response->resp_eax,
 			      &b, &c, &d);
 
-			/* NR cpus and apic id */
-			clear_bits(16, 31, (volatile unsigned long *)&b);
+			/*
+			 * NR cpus and apic id. b, c and d are 32-bit, so use
+			 * plain masks: the unsigned long bitops would modify
+			 * the neighbouring stack slot as well. (This used to
+			 * be clear_bits(16, 31, ...), which clears 31 bits
+			 * from bit 16 and so wiped the low half of the
+			 * func_response pointer next to b; the CPUID result
+			 * was then written to a random heap object.)
+			 */
+			b &= ~CPUID_LEAF1_EBX_CPU_MASK;
 			b |= ((vcpu->subid << 24)
 			      | (vcpu->guest->vcpu_count << 16));
 			func_response->resp_ebx = b;
 
 			/* No VMX or x2APIC */
 			if (cpu_info.vendor == x86_VENDOR_INTEL) {
-				clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, ECX, X2APIC), (volatile unsigned long *)&c);
-				clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, ECX, VMX), (volatile unsigned long *)&c);
+				c &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, ECX, X2APIC));
+				c &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, ECX, VMX));
 			}
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, ECX, MONITOR), (volatile unsigned long *)&c);
+			c &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, ECX, MONITOR));
 			func_response->resp_ecx = c;
 
 			/* No PAE, MTRR, PGE, ACPI, PSE & MSR */
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, PAE), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, MTRR), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, PGE), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, ACPI), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, HTT), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, PSE), (volatile unsigned long *)&d);
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, MSR), (volatile unsigned long *)&d);
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, PAE));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, MTRR));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, PGE));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, ACPI));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, HTT));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, PSE));
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, MSR));
 
 			func_response->resp_edx = d;
 			break;
@@ -126,7 +137,7 @@ static void init_vcpu_capabilities(struct vmm_vcpu *vcpu)
 
 			func_response->resp_ebx = b;
 			func_response->resp_ecx = c;
-			clear_bit(CPUID_BASE_FEAT_BIT(FEATURES, EDX, NX), (volatile unsigned long *)&d);
+			d &= ~(1U << CPUID_BASE_FEAT_BIT(FEATURES, EDX, NX));
 			func_response->resp_edx = d;
 			break;
 
