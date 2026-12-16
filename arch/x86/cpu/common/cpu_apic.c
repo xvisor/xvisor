@@ -720,7 +720,7 @@ lapic_timer_irq_unmask(struct vmm_host_irq *irq)
 int __cpuinit lapic_clockchip_init(void)
 {
 	int rc, irq;
-	u32 lvt;
+	u32 lvt, cc_khz;
 
 	lapic_sys_timer.clkchip.name = "lapic_clkchip";
 	lapic_sys_timer.clkchip.hirq = IRQ_VECTOR_TO_IRQ(LAPIC_TIMER_IRQ_VECTOR);
@@ -758,10 +758,24 @@ int __cpuinit lapic_clockchip_init(void)
 	lapic_write(LAPIC_LVTTR(this_cpu(lapic).vbase), lvt);
 	lapic_sys_timer.armed = 0;
 
+	/*
+	 * The clockchip must count at the rate of the comparator it
+	 * programs: the TSC in deadline mode, the LAPIC timer clock
+	 * otherwise. freq_khz is the TSC rate (it also drives the TSC
+	 * clocksource), and using it with the LAPIC counter made every
+	 * host timer event fire tsc_khz/lapic_khz times too late
+	 * (2.6x on a 2.6GHz host with a 1GHz LAPIC timer).
+	 */
+	cc_khz = cpu_info.lapic_khz;
+#ifdef CONFIG_USE_DEADLINE_TSC
+	if (this_cpu(lapic).deadline_supported)
+		cc_khz = lapic_sys_timer.freq_khz;
+#endif
+
 	vmm_clocks_calc_mult_shift(&lapic_sys_timer.clkchip.mult,
 				   &lapic_sys_timer.clkchip.shift,
 				   NSEC_PER_SEC,
-				   (lapic_sys_timer.freq_khz*1000),
+				   (cc_khz * 1000),
 				   5);
 	lapic_sys_timer.clkchip.min_delta_ns = 10000000;
 	lapic_sys_timer.clkchip.max_delta_ns =
@@ -769,7 +783,7 @@ int __cpuinit lapic_clockchip_init(void)
 				       &lapic_sys_timer.clkchip);
 
 	vmm_printf("%s: LAPIC Freq: %ukhz Max Delta NS: %lu\n",
-		   __func__, lapic_sys_timer.freq_khz,
+		   __func__, cc_khz,
 		   lapic_sys_timer.clkchip.max_delta_ns);
 
 	lapic_sys_timer.clkchip.set_mode = &lapic_clockchip_set_mode;
@@ -959,9 +973,8 @@ lapic_timer_init(void)
 	cpu_info.lapic_khz = lapic_calibrate_timer();
 
 	/*
-	 * We are going to USE TSC_DEADLINE mode which will use
-	 * TSC frequency to count. Hence High Resolution timer
-	 * needs to be programmed with same frequency.
+	 * The clocksource reads the TSC, so it runs at the TSC rate. The
+	 * clockchip picks its own rate, see lapic_clockchip_init().
 	 */
 	lapic_sys_timer.freq_khz = cpu_info.tsc_khz;
 	lapic_sys_timer.lapic = lapic;
