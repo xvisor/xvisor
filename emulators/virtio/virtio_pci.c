@@ -30,13 +30,39 @@
 #include <vio/vmm_virtio_pci.h>
 #include <emu/pci/pci_emu_core.h>
 
-#define VIRTIO_MAX_DEV_ID			10
+/*
+ * The DT "device_id" of a virtio PCI device is its device (slot)
+ * number on the bus. Slot 0 is the host bridge.
+ */
+#define VIRTIO_MAX_DEV_ID			31
 #define VIRTIO_MIN_DEV_ID			1
 
 #define VIRTIO_PCI_VENDOR_ID		0x1af4
-#define VIRTIO_PCI_DEVICE_ID_BASE	0x1000
 
-#define GET_VIRTIO_PCI_DEVICE_ID(did)	(VIRTIO_PCI_DEVICE_ID_BASE + did)
+/* PCI interrupt pin register value for INTA# */
+#define VIRTIO_PCI_INT_PIN_INTA		1
+
+/*
+ * This transport implements the legacy (virtio 0.9.5) PCI interface.
+ * Legacy drivers only bind to the transitional device IDs (0x1000 -
+ * 0x103f) and learn the device type from the PCI subsystem device ID,
+ * so each type needs its transitional ID (virtio spec 1.x, section
+ * 4.1.2.1), and the class code QEMU uses for it so firmware and OSes
+ * treat the function the same way.
+ */
+static const struct virtio_pci_id {
+	u32 type;	/* virtio device type (VMM_VIRTIO_ID_xxx) */
+	u16 device_id;	/* transitional PCI device ID */
+	u16 class;	/* PCI class << 8 | sub-class */
+} virtio_pci_ids[] = {
+	{ 1, 0x1000, 0x0200 },	/* network: ethernet controller */
+	{ 2, 0x1001, 0x0100 },	/* block: SCSI storage controller */
+	{ 3, 0x1003, 0x0780 },	/* console: other communication */
+	{ 4, 0x1005, 0x00ff },	/* entropy */
+	{ 5, 0x1002, 0x00ff },	/* memory balloon */
+	{ 8, 0x1004, 0x0100 },	/* SCSI host */
+	{ 9, 0x1009, 0x0200 },	/* 9P transport */
+};
 
 #define VIRTIO_PCI_EMU_IPRIORITY	(PCI_EMU_CORE_IPRIORITY +	\
 					 VMM_VIRTIO_IPRIORITY + 1)
@@ -114,6 +140,17 @@ static int virtio_pci_read(struct virtio_pci_dev *m,
 	return virtio_pci_config_read(m, offset, dst, dst_len);
 }
 
+/* Return the device and its transport state to their reset values */
+static int virtio_pci_reset(struct virtio_pci_dev *m)
+{
+	m->config.queue_sel = 0x0;
+	m->config.interrupt_state = 0x0;
+	m->config.status = 0x0;
+	vmm_devemu_emulate_irq(m->guest, m->irq, 0);
+
+	return vmm_virtio_reset(&m->dev);
+}
+
 static int virtio_pci_config_write(struct virtio_pci_dev *m,
 				   u32 offset, void *src, u32 src_len)
 {
@@ -142,6 +179,16 @@ static int virtio_pci_config_write(struct virtio_pci_dev *m,
 		}
 		break;
 	case VMM_VIRTIO_PCI_STATUS:
+		/*
+		 * Writing zero resets the device (virtio 0.9.5, 2.2.2.1):
+		 * the queues must be released so a driver that comes next,
+		 * like an OS after the firmware's driver, can set them up
+		 * again. Linux refuses queues whose PFN is still set.
+		 */
+		if (!(u8)val) {
+			rc = virtio_pci_reset(m);
+			break;
+		}
 		if ((u8)val != m->config.status) {
 			m->dev.emu->status_changed(&m->dev, val);
 		}
@@ -182,22 +229,84 @@ static int virtio_pci_emulator_reset(struct pci_device *pdev)
 	return VMM_OK;
 }
 
+/*
+ * The virtio device type and interrupt are properties of the BAR node
+ * (bars/<bar>) that carries the transport. Return those of the first
+ * BAR that has them.
+ */
+static int virtio_pci_find_type(struct vmm_devtree_node *node,
+				u32 *type, u32 *irq)
+{
+	struct vmm_devtree_node *bars, *bar;
+	int rc = VMM_ENOTAVAIL;
+
+	bars = vmm_devtree_getchild(node, "bars");
+	if (!bars)
+		return VMM_ENOTAVAIL;
+
+	vmm_devtree_for_each_child(bar, bars) {
+		if (vmm_devtree_read_u32(bar, "virtio_type", type))
+			continue;
+		if (vmm_devtree_read_u32_atindex(bar,
+				VMM_DEVTREE_INTERRUPTS_ATTR_NAME, irq, 0))
+			*irq = 0;
+		vmm_devtree_dref_node(bar);
+		rc = VMM_OK;
+		break;
+	}
+	vmm_devtree_dref_node(bars);
+
+	return rc;
+}
+
 static int virtio_pci_emulator_probe(struct pci_device *pdev,
 				     struct vmm_guest *guest,
 				     const struct vmm_devtree_nodeid *eid)
 {
 	struct pci_class *class = PCI_DEVICE_TO_CLASS(pdev);
+	const struct virtio_pci_id *id = NULL;
+	u32 type, irq, i;
+	int rc;
 
-	/* sanitize device ID */
+	/* sanitize device (slot) number */
 	if((pdev->device_id > VIRTIO_MAX_DEV_ID) ||
 				(pdev->device_id < VIRTIO_MIN_DEV_ID)) {
 		return VMM_EFAIL;
 	}
 
-	/* Virtio device */
+	rc = virtio_pci_find_type(pdev->node, &type, &irq);
+	if (rc) {
+		vmm_printf("%s: %s/%s: no virtio_type in any BAR\n",
+			   __func__, guest->name, pdev->node->name);
+		return rc;
+	}
+
+	for (i = 0; i < array_size(virtio_pci_ids); i++) {
+		if (virtio_pci_ids[i].type == type) {
+			id = &virtio_pci_ids[i];
+			break;
+		}
+	}
+	if (!id) {
+		vmm_printf("%s: %s/%s: virtio type %d has no legacy PCI ID\n",
+			   __func__, guest->name, pdev->node->name, type);
+		return VMM_ENOTSUPP;
+	}
+
 	class->conf_header.vendor_id = VIRTIO_PCI_VENDOR_ID;
-	/* Block Device */
-	class->conf_header.device_id = GET_VIRTIO_PCI_DEVICE_ID(pdev->device_id);
+	class->conf_header.device_id = id->device_id;
+	class->conf_header.class = id->class >> 8;
+	class->conf_header.sub_class = id->class & 0xff;
+	class->conf_header.subsystem_vendor_id = VIRTIO_PCI_VENDOR_ID;
+	class->conf_header.subsystem_device_id = type;
+
+	/*
+	 * The BAR raises a single interrupt: INTA#. Pre-load the
+	 * interrupt line with it for guests that don't run firmware
+	 * which assigns one.
+	 */
+	class->conf_header.int_pin = VIRTIO_PCI_INT_PIN_INTA;
+	class->conf_header.int_line = irq;
 
 	pdev->priv = NULL;
 
@@ -269,14 +378,7 @@ static int virtio_pci_bar_write32(struct vmm_emudev *edev,
 
 static int virtio_pci_bar_reset(struct vmm_emudev *edev)
 {
-	struct virtio_pci_dev *m = edev->priv;
-
-	m->config.queue_sel = 0x0;
-	m->config.interrupt_state = 0x0;
-	m->config.status = 0x0;
-	vmm_devemu_emulate_irq(m->guest, m->irq, 0);
-
-	return vmm_virtio_reset(&m->dev);
+	return virtio_pci_reset(edev->priv);
 }
 
 static int virtio_pci_bar_remove(struct vmm_emudev *edev)

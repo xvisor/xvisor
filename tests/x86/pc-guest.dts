@@ -150,10 +150,13 @@
 						manifest_type = "virtual";
 						address_type = "io";
 						/*
-						 * PCI device ID is 0x1000 + device_id:
-						 * 0x1001 is the legacy virtio-blk ID.
+						 * PCI device (slot) number. Slot 1 is
+						 * where SeaBIOS's IRQ routing table puts
+						 * the PIIX3 ISA bridge, so avoid it. On
+						 * slot 3, INTA# is PIRQD, which SeaBIOS
+						 * routes to IRQ 11 (see "interrupts").
 						 */
-						device_id = <1>;
+						device_id = <3>;
 
 						bars {
 							bar0@virtio-blk0 {
