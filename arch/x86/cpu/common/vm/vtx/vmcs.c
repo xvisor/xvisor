@@ -660,8 +660,13 @@ int vmx_write_guest_msr(struct vcpu_hw_context *context, u32 msr, u64 val)
 int vmx_set_control_params(struct vcpu_hw_context *context)
 {
 	int rc = VMM_OK;
-	/* VPID 0 is reserved for VMX root operation (the host). */
-	u32 vcpu_id = context->assoc_vcpu->subid = 1;
+	/*
+	 * VPIDs tag TLB entries, so they must differ between all vCPUs of
+	 * all guests: derive them from the system wide vCPU id, not the
+	 * per guest subid. VPID 0 is reserved for VMX root operation (the
+	 * host).
+	 */
+	u32 vcpu_id = context->assoc_vcpu->id + 1;
 
 	vmx_setup_pin_controls();
 	context->vmx_proc_ctls = vmx_setup_proc_controls();
