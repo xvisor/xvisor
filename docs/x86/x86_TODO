@@ -13,7 +13,7 @@ Guest support (Intel VT-x):
 7. Guest reset through port 0xCF9, the i8042 reset command and triple
    faults (the guest is stopped today).
 8. Let Linux calibrate the TSC against the PIT, or give it the TSC
-   frequency directly.
+   frequency directly. (Guests fall back to the jiffies clocksource.)
 9. Switch extended FPU state (XSAVE) between vCPUs sharing a CPU.
 10. Relocatable PCI BARs.
 11. VGA emulation.
