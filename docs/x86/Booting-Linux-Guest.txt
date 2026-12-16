@@ -10,6 +10,11 @@ Everything runs on QEMU/KVM with nested VT-x, so no spare machine is
 needed. The guest is a plain uniprocessor PC described by
 tests/x86/pc-guest.dts.
 
+Sections A-F build the smallest such stack, with a one-program
+initramfs. Section J replaces the guest disk with a full Linux
+distribution (Alpine, or an unmodified Debian cloud image) that boots to
+a login prompt on the serial console.
+
 
 A. Requirements
 ---------------
@@ -172,7 +177,7 @@ The output interleaves three sources:
 A successful boot looks like this (trimmed):
 
 	[guest0/debugcon] SeaBIOS (version rel-1.17.0-0-gb52ca86)
-	[guest0/debugcon] |0efef000| found virtio-blk at 00:01.0
+	[guest0/debugcon] |0efef000| found virtio-blk at 00:03.0
 	[guest0/debugcon] Booting from Hard Disk...
 	[guest0/uart0] [    0.000000] Linux version 6.6.134-0-virt ...
 	[guest0/uart0] HELLO FROM X86 USERSPACE INIT (PID 1)!
@@ -212,7 +217,8 @@ H. What the guest gets
      at 0xE0000 with an alias below 4GiB.
    - 8259 PIC pair, 8254 PIT (with port 0x61), MC146818 RTC/CMOS, HPET,
      i8042 keyboard controller, two 16550 UARTs, QEMU fw_cfg, i440FX
-     host bridge and one legacy virtio block device at a fixed I/O BAR.
+     host bridge and one legacy (transitional) virtio block device in
+     slot 3 at a fixed I/O BAR, interrupt INTA# on IRQ 11.
 
 
 I. Limitations
@@ -227,3 +233,43 @@ I. Limitations
      jiffies as clocksource.
    - Extended FPU state is not switched between vCPUs; one vCPU per
      physical CPU only.
+
+
+J. Booting a Linux distribution
+-------------------------------
+
+Any distribution whose kernel has the legacy virtio PCI and virtio-blk
+drivers boots on the same guest. Use its disk image as the second QEMU
+IDE disk in place of guest.disk (see "Running"). The console is the
+first serial port (ttyS0), and the kernel needs "nolapic noapic" only
+where it would otherwise look for an APIC that the guest doesn't have.
+
+Alpine Linux: tests/x86/os/mk-alpine-disk.sh builds a 512MiB disk with
+Limine and the Alpine kernel on a FAT16 partition and an Alpine 3.20
+root filesystem (OpenRC, getty on ttyS0, root without password) on an
+ext4 partition. It needs no root privileges, only subuid/subgid entries
+for the user, and verifies every package against Alpine's keys:
+
+	# tests/x86/os/mk-alpine-disk.sh /tmp/alpine
+	# qemu-system-x86_64 ... -drive file=/tmp/alpine/alpine.disk,format=raw,if=ide,index=1 ...
+
+	Welcome to Alpine Linux 3.20
+	Kernel 6.6.142-0-virt on an x86_64 (/dev/ttyS0)
+
+	xvisor-guest login:
+
+Debian: the "nocloud" cloud image boots unmodified, with its own GRUB,
+kernel and initramfs, and systemd reaches multi-user.target. Log in as
+root without a password:
+
+	# curl -LO https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.tar.xz
+	# tar -xJf debian-12-nocloud-amd64.tar.xz
+	# qemu-system-x86_64 ... -drive file=disk.raw,format=raw,if=ide,index=1 ...
+
+	Debian GNU/Linux 12 localhost ttyS0
+
+	localhost login:
+
+Check the image against the SHA512SUMS file next to it on the server.
+The guest sees the whole host disk, so changes made in the guest are
+written to the image file.
