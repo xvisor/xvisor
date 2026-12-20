@@ -348,6 +348,9 @@ static void imsic_ids_local_sync(struct imsic_priv *priv)
 
 static void imsic_ids_local_delivery(struct imsic_priv *priv, bool enable)
 {
+	irq_flags_t flags;
+
+	arch_cpu_irq_save(flags);
 	if (enable) {
 		imsic_csr_write(IMSIC_EITHRESHOLD, IMSIC_ENABLE_EITHRESHOLD);
 		imsic_csr_write(IMSIC_EIDELIVERY, IMSIC_ENABLE_EIDELIVERY);
@@ -355,6 +358,7 @@ static void imsic_ids_local_delivery(struct imsic_priv *priv, bool enable)
 		imsic_csr_write(IMSIC_EIDELIVERY, IMSIC_DISABLE_EIDELIVERY);
 		imsic_csr_write(IMSIC_EITHRESHOLD, IMSIC_DISABLE_EITHRESHOLD);
 	}
+	arch_cpu_irq_restore(flags);
 }
 
 static int imsic_ids_alloc(struct imsic_priv *priv,
