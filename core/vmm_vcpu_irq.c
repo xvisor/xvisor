@@ -21,6 +21,7 @@
  * @brief source code for vcpu irq processing
  */
 
+#include <arch_barrier.h>
 #include <arch_vcpu.h>
 #include <vmm_error.h>
 #include <vmm_heap.h>
@@ -184,6 +185,7 @@ void vmm_vcpu_irq_assert(struct vmm_vcpu *vcpu, u32 irq_no, u64 reason)
 				DEASSERTED, ASSERTED) == DEASSERTED) {
 		if (arch_vcpu_irq_assert(vcpu, irq_no, reason) == VMM_OK) {
 			vcpu->irqs.irq[irq_no].reason = reason;
+			arch_smp_wmb();
 			arch_atomic_inc(&vcpu->irqs.execute_pending);
 			arch_atomic64_inc(&vcpu->irqs.assert_count);
 			asserted = TRUE;
