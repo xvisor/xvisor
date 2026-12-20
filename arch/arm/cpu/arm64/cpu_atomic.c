@@ -82,7 +82,9 @@ long __lock arch_atomic_add_return(atomic_t *atom, long value)
 "	cbnz	%w1, 1b"
 	: "=&r" (result), "=&r" (tmp), "+o" (atom->counter)
 	: "r" (&atom->counter), "Ir" (value)
-	: "cc");
+	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return result;
 }
@@ -99,7 +101,9 @@ long __lock arch_atomic_sub_return(atomic_t *atom, long value)
 "	cbnz	%w1, 1b"
 	: "=&r" (result), "=&r" (tmp), "+o" (atom->counter)
 	: "r" (&atom->counter), "Ir" (value)
-	: "cc");
+	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return result;
 }
@@ -115,7 +119,9 @@ long __lock arch_atomic_xchg(atomic_t *atom, long newval)
 "	cbnz	%w0, 1b\n"
 	: "=&r" (tmp), "=&r" (previous), "+o" (atom->counter)
 	: "r" (&atom->counter), "Ir" (newval)
-	: "cc");
+	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return previous;
 }
@@ -134,7 +140,9 @@ long __lock arch_atomic_cmpxchg(atomic_t *atom, long oldval, long newval)
 "2:"
 	: "=&r" (tmp), "=&r" (previous), "+o" (atom->counter)
 	: "r" (&atom->counter), "Ir" (oldval), "r" (newval)
-	: "cc");
+	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return previous;
 }

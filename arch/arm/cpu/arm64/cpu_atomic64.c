@@ -86,6 +86,8 @@ u64 __lock arch_atomic64_add_return(atomic64_t *atom, u64 value)
 	: "Ir" (value)
 	: "cc", "memory");
 
+	arch_smp_mb();
+
 	return result;
 }
 
@@ -102,6 +104,8 @@ u64 __lock arch_atomic64_sub_return(atomic64_t *atom, u64 value)
 	: "Ir" (value)
 	: "cc", "memory");
 
+	arch_smp_mb();
+
 	return result;
 }
 
@@ -117,6 +121,8 @@ u64 __lock arch_atomic64_xchg(atomic64_t *atom, u64 newval)
 	: "=&r" (res), "=&r" (previous), "+Q" (atom->counter)
 	: "r" (newval)
 	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return previous;
 }
@@ -136,6 +142,8 @@ u64 __lock arch_atomic64_cmpxchg(atomic64_t *atom, u64 oldval, u64 newval)
 	: "=&r" (res), "=&r" (previous), "+Q" (atom->counter)
 	: "Ir" (oldval), "r" (newval)
 	: "cc", "memory");
+
+	arch_smp_mb();
 
 	return previous;
 }
