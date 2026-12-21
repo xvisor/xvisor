@@ -54,7 +54,7 @@ static inline void cpu_mmu_clean_invalidate(void *va)
 	asm volatile("dc civac, %0\t\n"
 		     "dsb sy\t\n"
 		     "isb\t\n"
-		     : : "r" ((unsigned long)va));
+		     : : "r" ((unsigned long)va) : "memory");
 }
 
 static inline void cpu_mmu_invalidate_range(virtual_addr_t start,
