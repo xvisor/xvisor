@@ -75,7 +75,7 @@
 	asm volatile("msr " stringify(__spr) ", %0\n\t"		\
 		     "dsb sy\n\t"				\
 		     "isb\n\t"					\
-		     : : "r" (__v));				\
+		     : : "r" (__v) : "memory");			\
 } while (0)
 
 #define read_mpidr()		mrs(mpidr_el1)
