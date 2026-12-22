@@ -180,11 +180,11 @@ bool cpu_vcpu_cp14_read(struct vmm_vcpu *vcpu,
 			goto bad_reg;
 		switch (CRn) {
 		case 0:	/* TEECR */
-			s->teecr32_el1 = mrs(teecr32_el1);
+			s->teecr32_el1 = mrs(S2_2_C0_C0_0);
 			*data = s->teecr32_el1;
 			break;
 		case 1:	/* TEEHBR */
-			s->teehbr32_el1 = mrs(teehbr32_el1);
+			s->teehbr32_el1 = mrs(S2_2_C1_C0_0);
 			*data = s->teehbr32_el1;
 			break;
 		default:
@@ -219,11 +219,11 @@ bool cpu_vcpu_cp14_write(struct vmm_vcpu *vcpu,
 			goto bad_reg;
 		switch (CRn) {
 		case 0:	/* TEECR */
-			msr(teecr32_el1, data);
+			msr(S2_2_C0_C0_0, data);
 			s->teecr32_el1 = data;
 			break;
 		case 1:	/* TEEHBR */
-			msr(teehbr32_el1, data);
+			msr(S2_2_C1_C0_0, data);
 			s->teehbr32_el1 = data;
 			break;
 		default:
