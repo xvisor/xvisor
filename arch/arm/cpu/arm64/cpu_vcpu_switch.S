@@ -82,9 +82,9 @@ cpu_vcpu_sysregs_regs_save:
 	and	x1, x1, #ID_PFR0_THUMBEE_MASK
 	cmp	x1, #0
 	beq	save_skip_thumbee
-	mrs	x1, teecr32_el1		/* teecr32_el1 */
+	mrs	x1, S2_2_C0_C0_0		/* teecr32_el1 */
 	str	w1, [x0, #ARM_PRIV_SYSREGS_teecr32_el1]
-	mrs	x1, teehbr32_el1	/* teehbr32_el1 */
+	mrs	x1, S2_2_C1_C0_0	/* teehbr32_el1 */
 	str	w1, [x0, #ARM_PRIV_SYSREGS_teehbr32_el1]
 save_skip_thumbee:
 	ldr	x1, [sp], #8
@@ -154,9 +154,9 @@ cpu_vcpu_sysregs_regs_restore:
 	cmp	x1, #0
 	beq	restore_skip_thumbee
 	ldr	w1, [x0, #ARM_PRIV_SYSREGS_teecr32_el1]
-	msr	teecr32_el1, x1		/* teecr32_el1 */
+	msr	S2_2_C0_C0_0, x1		/* teecr32_el1 */
 	ldr	w1, [x0, #ARM_PRIV_SYSREGS_teehbr32_el1]
-	msr	teehbr32_el1, x1	/* teehbr32_el1 */
+	msr	S2_2_C1_C0_0, x1	/* teehbr32_el1 */
 restore_skip_thumbee:
 	ldr	x1, [sp], #8
 	ret
