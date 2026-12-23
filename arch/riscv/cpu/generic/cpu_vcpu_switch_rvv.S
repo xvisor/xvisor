@@ -68,6 +68,7 @@ __cpu_vcpu_rvv_save:
 
     csrr t3, vlenb
     slli t2, t3, 3
+    csrw vstart, zero
     vs8r.v  v0, (t1)
     add t1, t1, t2
     vs8r.v  v8, (t1)
