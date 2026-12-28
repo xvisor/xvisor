@@ -295,6 +295,7 @@ enum vm_exit_code {
 	VMEXIT_MONITOR			= 138,
 	VMEXIT_MWAIT			= 139,
 	VMEXIT_MWAIT_CONDITIONAL	= 140,
+	VMEXIT_XSETBV			= 141,
 	VMEXIT_NPF			= 1024, /* nested paging fault */
 	VMEXIT_INVALID			=  -1
 };

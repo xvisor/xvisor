@@ -37,6 +37,7 @@ cpu-common-objs-$(CONFIG_VEXT) += vm/guest_cpu.o
 cpu-common-objs-y+= vm/arch_guest_helper.o
 cpu-common-objs-$(CONFIG_VEXT_AMD_SVM)+= vm/svm/intercept.o
 cpu-common-objs-$(CONFIG_VEXT_AMD_SVM)+= vm/svm/svm.o
+cpu-common-objs-$(CONFIG_VEXT_AMD_SVM)+= vm/svm/npt.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/vmcs.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/vmx.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/intercept.o
