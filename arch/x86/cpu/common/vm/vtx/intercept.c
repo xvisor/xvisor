@@ -17,7 +17,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
  * @file intercept.c
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
  * @brief VMX intercept (VM exit) handling code.
  *
  * Every VM exit lands in vmx_vcpu_exit(). It is called from the
@@ -53,7 +53,7 @@
 #include <vm/vmx.h>
 #include <vm/ept.h>
 #include <vm/vmx_intercept.h>
-#include <vm/vmx_emulate.h>
+#include <vm/emulate.h>
 #include <x86_debug_log.h>
 
 DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(vtx_intercept, X86_DEBUG_LOG_LVL_INFO);
@@ -196,215 +196,15 @@ static void vmx_requeue_idt_vectoring_event(void)
 }
 
 /*
- * ---------------------------------------------------------------------
- * CPUID
- * ---------------------------------------------------------------------
- *
- * The guest sees the host CPU (same vendor, family, model, caches and
- * instruction set) minus everything we don't virtualize. Feature bits
- * are filtered with whitelists so that new host features never leak to
- * the guest by accident.
+ * CPUID: what the guest sees is worked out in vm/guest_cpu.c
  */
-
-/* CPUID.1:ECX */
-#define CPUID1_ECX_SSE3		(1U << 0)
-#define CPUID1_ECX_PCLMUL	(1U << 1)
-#define CPUID1_ECX_SSSE3	(1U << 9)
-#define CPUID1_ECX_CX16		(1U << 13)
-#define CPUID1_ECX_SSE41	(1U << 19)
-#define CPUID1_ECX_SSE42	(1U << 20)
-#define CPUID1_ECX_MOVBE	(1U << 22)
-#define CPUID1_ECX_POPCNT	(1U << 23)
-#define CPUID1_ECX_AES		(1U << 25)
-#define CPUID1_ECX_RDRAND	(1U << 30)
-#define CPUID1_ECX_HYPERVISOR	(1U << 31)
-/* Offered only when the host supports XSAVE (vmx_guest_xcr0_mask) */
-#define CPUID1_ECX_FMA		(1U << 12)
-#define CPUID1_ECX_XSAVE	(1U << 26)
-#define CPUID1_ECX_OSXSAVE	(1U << 27)
-#define CPUID1_ECX_AVX		(1U << 28)
-#define CPUID1_ECX_F16C		(1U << 29)
-#define CPUID1_ECX_XSAVE_SET	(CPUID1_ECX_FMA | CPUID1_ECX_XSAVE	\
-				 | CPUID1_ECX_AVX | CPUID1_ECX_F16C)
-#define CPUID7_EBX_AVX2		(1U << 5)
-#define XSTATE_AVX		(1ULL << 2)
-
-#define CPUID1_ECX_ALLOWED	(CPUID1_ECX_SSE3 | CPUID1_ECX_PCLMUL	\
-				 | CPUID1_ECX_SSSE3 | CPUID1_ECX_CX16	\
-				 | CPUID1_ECX_SSE41 | CPUID1_ECX_SSE42	\
-				 | CPUID1_ECX_MOVBE | CPUID1_ECX_POPCNT	\
-				 | CPUID1_ECX_AES | CPUID1_ECX_RDRAND)
-
-/*
- * CPUID.1:EDX: FPU, VME, DE, PSE, TSC, MSR, PAE, CX8, SEP, PGE, CMOV,
- * PAT, PSE36, CLFSH, MMX, FXSR, SSE, SSE2, SS. Not exposed (yet): MCE,
- * MCA (no machine check emulation), MTRR, APIC (no LAPIC emulation
- * for VMX guests yet), ACPI/TM/PBE/DS (thermal & debug store MSRs), HTT.
- */
-#define CPUID1_EDX_ALLOWED	0x0f8ba97fU
-
-/*
- * CPUID.7.0:EBX: FSGSBASE(0), BMI1(3), SMEP(7), BMI2(8), ERMS(9),
- * RDSEED(18), ADX(19), SMAP(20), CLFLUSHOPT(23), CLWB(24), SHA(29).
- * All of these work natively in VMX non-root operation.
- */
-#define CPUID7_EBX_ALLOWED	0x219c0389U
-
-/* CPUID.80000001h:ECX: LAHF/SAHF(0), ABM/LZCNT(5), PREFETCHW(8) */
-#define CPUID81_ECX_ALLOWED	0x00000121U
-/* CPUID.80000001h:EDX: SYSCALL(11), NX(20), 1GB pages(26), LM(29) */
-#define CPUID81_EDX_ALLOWED	0x24100800U
-
-#define CPUID_GUEST_MAX_LEAF		0x16
-#define CPUID_GUEST_MAX_EXT_LEAF	0x80000008
-
 static void vmx_handle_cpuid(struct vcpu_hw_context *context)
 {
-	u32 leaf = (u32)context->g_regs[GUEST_REGS_RAX];
-	u32 subleaf = (u32)context->g_regs[GUEST_REGS_RCX];
-	u32 a = 0, b = 0, c = 0, d = 0;
-	u32 host_max;
+	u32 a, b, c, d;
 
-	/* Query host first. Out of range leaves read as zeros. */
-	if (leaf < 0x40000000) {
-		cpuid(0, &host_max, &b, &c, &d);
-		if (leaf <= host_max && leaf <= CPUID_GUEST_MAX_LEAF)
-			cpuid_count(leaf, subleaf, &a, &b, &c, &d);
-		else
-			a = b = c = d = 0;
-	} else if (leaf >= 0x80000000) {
-		cpuid(0x80000000, &host_max, &b, &c, &d);
-		if (leaf <= host_max && leaf <= CPUID_GUEST_MAX_EXT_LEAF)
-			cpuid_count(leaf, subleaf, &a, &b, &c, &d);
-		else
-			a = b = c = d = 0;
-	}
-
-	switch (leaf) {
-	case 0x0:
-		/* Max standard leaf, vendor string is kept */
-		if (a > CPUID_GUEST_MAX_LEAF)
-			a = CPUID_GUEST_MAX_LEAF;
-		break;
-
-	case 0x1:
-		/*
-		 * EBX: keep brand index and CLFLUSH line size, report one
-		 * logical processor with initial APIC ID 0 (UP guest).
-		 */
-		b = (b & 0x0000ffff) | (1 << 16);
-		if (vmx_guest_xcr0_mask) {
-			/* OSXSAVE mirrors the guest's own CR4, not ours */
-			c &= (CPUID1_ECX_ALLOWED | CPUID1_ECX_XSAVE_SET);
-			if (!(vmx_guest_xcr0_mask & XSTATE_AVX))
-				c &= ~(CPUID1_ECX_AVX | CPUID1_ECX_FMA |
-				       CPUID1_ECX_F16C);
-			if (context->vmx_cr4_shadow & X86_CR4_OSXSAVE)
-				c |= CPUID1_ECX_OSXSAVE;
-		} else {
-			c &= CPUID1_ECX_ALLOWED;
-		}
-		c |= CPUID1_ECX_HYPERVISOR;
-		d &= CPUID1_EDX_ALLOWED;
-		break;
-
-	case 0x2:
-		/* Legacy cache/TLB descriptors: harmless */
-		break;
-
-	case 0x4:
-		/* Deterministic cache parameters: describe a single core */
-		a &= ~(0x3fU << 26);	/* cores per package - 1 = 0 */
-		a &= ~(0xfffU << 14);	/* threads sharing cache - 1 = 0 */
-		break;
-
-	case 0x7:
-		if (subleaf == 0) {
-			a = 0;			/* no further subleaves */
-			b &= CPUID7_EBX_ALLOWED |
-			     ((vmx_guest_xcr0_mask & XSTATE_AVX) ?
-			      CPUID7_EBX_AVX2 : 0);
-			c = 0;
-			d = 0;
-		} else {
-			a = b = c = d = 0;
-		}
-		break;
-
-	case 0xd:
-		/*
-		 * XSAVE state enumeration, limited to the components in
-		 * vmx_guest_xcr0_mask. The guest's XCR0 is loaded whenever
-		 * it runs, so the host's "size for enabled features" values
-		 * (subleaf 0 EBX) already describe the guest.
-		 */
-		if (!vmx_guest_xcr0_mask) {
-			a = b = c = d = 0;
-		} else if (subleaf == 0) {
-			a = (u32)vmx_guest_xcr0_mask;
-			d = 0;
-			/* Max size over all offered components */
-			c = (vmx_guest_xcr0_mask & XSTATE_AVX) ?
-				(576 + 256) : 576;
-		} else if (subleaf == 1) {
-			/* XSAVEOPT only: no XSAVES/XSS, no XSAVEC */
-			a &= 0x1;
-			b = c = d = 0;
-		} else if (subleaf < 64 &&
-			   (vmx_guest_xcr0_mask & (1ULL << subleaf))) {
-			/* Size/offset of an offered component: as is */
-		} else {
-			a = b = c = d = 0;
-		}
-		break;
-
-	case 0x15:	/* TSC / core crystal clock ratio */
-	case 0x16:	/* Processor frequency information */
-		/*
-		 * Passed through so that the guest knows the TSC frequency
-		 * without calibrating it against emulated timers.
-		 */
-		break;
-
-	case 0x80000000:
-		if (a > CPUID_GUEST_MAX_EXT_LEAF)
-			a = CPUID_GUEST_MAX_EXT_LEAF;
-		b = c = d = 0;
-		break;
-
-	case 0x80000001:
-		a = b = 0;
-		c &= CPUID81_ECX_ALLOWED;
-		d &= CPUID81_EDX_ALLOWED;
-		break;
-
-	case 0x80000002:	/* Processor brand string */
-	case 0x80000003:
-	case 0x80000004:
-	case 0x80000006:	/* L2 cache information */
-		break;
-
-	case 0x80000007:
-		/* Only advertise the invariant TSC */
-		a = b = c = 0;
-		d &= (1U << 8);
-		break;
-
-	case 0x80000008:
-		/* Physical/linear address sizes */
-		a &= 0xffff;
-		b = c = d = 0;
-		break;
-
-	default:
-		/*
-		 * Monitor/MWAIT (5), thermal (6), perfmon (0xa), topology
-		 * (0xb/0x1f), RDT, SGX, PT, hypervisor range
-		 * (0x40000000+) and anything unknown: not available.
-		 */
-		a = b = c = d = 0;
-		break;
-	}
+	x86_guest_cpuid((u32)context->g_regs[GUEST_REGS_RAX],
+			(u32)context->g_regs[GUEST_REGS_RCX],
+			context->vmx_cr4_shadow, &a, &b, &c, &d);
 
 	context->g_regs[GUEST_REGS_RAX] = a;
 	context->g_regs[GUEST_REGS_RBX] = b;
@@ -532,7 +332,7 @@ static int vmx_handle_crx_exit(struct vcpu_hw_context *context)
 
 	switch (type) {
 	case 0: /* MOV to CR */
-		val = vmx_get_gpr(context, reg);
+		val = x86_get_gpr(context, reg);
 		switch (cr) {
 		case 0:
 			if (vmx_set_cr0(context, val) != VMM_OK)
@@ -570,10 +370,10 @@ static int vmx_handle_crx_exit(struct vcpu_hw_context *context)
 	case 1: /* MOV from CR (only CR3/CR8 can exit) */
 		switch (cr) {
 		case 3:
-			vmx_set_gpr(context, reg, vmr(GUEST_CR3));
+			x86_set_gpr(context, reg, vmr(GUEST_CR3));
 			break;
 		case 8:
-			vmx_set_gpr(context, reg, context->g_cr8);
+			x86_set_gpr(context, reg, context->g_cr8);
 			break;
 		default:
 			vmx_inject_ud(context);
@@ -766,87 +566,6 @@ static int vmx_handle_wrmsr(struct vcpu_hw_context *context)
  * ---------------------------------------------------------------------
  */
 
-/* Bochs/QEMU debug console port. SeaBIOS logs here by default. */
-#define DEBUGCON_PORT		0x402
-#define DEBUGCON_READBACK	0xe9	/* value read back from the port */
-
-/*
- * Emit one character written to the debug console port. Characters are
- * collected into lines so that the output isn't interleaved with the
- * hypervisor's own messages in the middle of a line.
- */
-static void vmx_debugcon_putc(struct vcpu_hw_context *context, char ch)
-{
-	if (ch == '\r')
-		return;
-
-	if (ch != '\n' &&
-	    context->dbgcon_len < (int)sizeof(context->dbgcon_buf) - 1) {
-		context->dbgcon_buf[context->dbgcon_len++] = ch;
-		return;
-	}
-
-	context->dbgcon_buf[context->dbgcon_len] = '\0';
-	vmm_printf("[%s/debugcon] %s\n", context->assoc_vcpu->guest->name,
-		   context->dbgcon_buf);
-	context->dbgcon_len = 0;
-	if (ch != '\n')
-		context->dbgcon_buf[context->dbgcon_len++] = ch;
-}
-
-/*
- * Is there an emulated device behind this I/O port? The device
- * emulation core halts the vCPU when asked to emulate an access nobody
- * claims, which is right for platforms where that means a broken
- * guest. A PC however probes lots of legacy ports that may or may not
- * be populated, so we check first.
- */
-static bool vmx_port_has_device(struct vcpu_hw_context *context, u32 port)
-{
-	return vmm_guest_find_region(context->assoc_vcpu->guest, port,
-				     VMM_REGION_VIRTUAL | VMM_REGION_IO,
-				     FALSE) != NULL;
-}
-
-/*
- * Perform a single port read/write on the device emulators. Ports with
- * no device behave like an empty ISA bus: reads return all ones and
- * writes go nowhere.
- */
-static u32 vmx_port_read(struct vcpu_hw_context *context, u32 port,
-			 u32 size)
-{
-	u32 val = 0;
-
-	/*
-	 * QEMU's debugcon reads back 0xe9. Firmware (SeaBIOS) checks this
-	 * to decide whether to emit its debug log on the port.
-	 */
-	if (port == DEBUGCON_PORT && !vmx_port_has_device(context, port))
-		return DEBUGCON_READBACK;
-
-	if (!vmx_port_has_device(context, port) ||
-	    vmm_devemu_emulate_ioread(context->assoc_vcpu, port, &val, size,
-				      VMM_DEVEMU_NATIVE_ENDIAN) != VMM_OK)
-		val = 0xffffffff;
-
-	return val;
-}
-
-static void vmx_port_write(struct vcpu_hw_context *context, u32 port,
-			   u32 size, u32 val)
-{
-	if (vmx_port_has_device(context, port)) {
-		vmm_devemu_emulate_iowrite(context->assoc_vcpu, port, &val,
-					   size, VMM_DEVEMU_NATIVE_ENDIAN);
-		return;
-	}
-
-	if (port == DEBUGCON_PORT)
-		vmx_debugcon_putc(context, (char)val);
-	/* POST codes and writes to absent devices are dropped */
-}
-
 /*
  * String I/O (INS/OUTS, optionally REP prefixed). The processor gives
  * us the linear address of the first element; the address size and the
@@ -857,11 +576,7 @@ static int vmx_handle_string_io(struct vcpu_hw_context *context,
 {
 	u64 instr_info = vmr(VMX_INSTRUCTION_INFO);
 	u64 lin = vmr(GUEST_LINEAR_ADDRESS);
-	bool df = !!(vmr(GUEST_RFLAGS) & X86_EFLAGS_DF);
-	int idx_reg = in ? GUEST_REGS_RDI : GUEST_REGS_RSI;
-	u64 addr_mask, count, idx, rcx;
-	u32 val;
-	s64 step;
+	u64 addr_mask;
 
 	/* Address size: bits 9:7 of the instruction info (0:16 1:32 2:64) */
 	switch ((instr_info >> 7) & 0x7) {
@@ -876,42 +591,13 @@ static int vmx_handle_string_io(struct vcpu_hw_context *context,
 		break;
 	}
 
-	rcx = context->g_regs[GUEST_REGS_RCX];
-	count = rep ? (rcx & addr_mask) : 1;
-	step = df ? -(s64)size : (s64)size;
-	idx = context->g_regs[idx_reg];
-
-	for (; count; count--) {
-		if (in) {
-			val = vmx_port_read(context, port, size);
-			if (vmx_write_guest_linear(context, lin, &val, size))
-				goto fault;
-		} else {
-			val = 0;
-			if (vmx_read_guest_linear(context, lin, &val, size))
-				goto fault;
-			vmx_port_write(context, port, size, val);
-		}
-
-		lin += step;
-		idx = (idx & ~addr_mask) | ((idx + step) & addr_mask);
-		if (rep)
-			rcx = (rcx & ~addr_mask) | ((rcx - 1) & addr_mask);
+	if (x86_guest_string_io(context, port, size, in, rep, lin,
+				addr_mask) != VMM_OK) {
+		vmx_inject_gp(context);
+		return VMM_OK;
 	}
 
-	context->g_regs[idx_reg] = idx;
-	context->g_regs[GUEST_REGS_RCX] = rcx;
 	vmx_skip_instruction(context);
-
-	return VMM_OK;
-
-fault:
-	/* Memory operand not reachable; commit progress and fault */
-	context->g_regs[idx_reg] = idx;
-	context->g_regs[GUEST_REGS_RCX] = rcx;
-	vmm_printf("%s: string I/O to unmapped linear 0x%"PRIx64"\n",
-		   context->assoc_vcpu->name, lin);
-	vmx_inject_gp(context);
 
 	return VMM_OK;
 }
@@ -935,7 +621,7 @@ static int vmx_handle_io_instruction_exit(struct vcpu_hw_context *context)
 
 	if (ioe.bits.direction) {
 		/* IN: AL/AX are merged, EAX zero extends into RAX */
-		val = vmx_port_read(context, port, size);
+		val = x86_guest_port_read(context, port, size);
 		switch (size) {
 		case 1:
 			rax = (rax & ~0xffULL) | (val & 0xff);
@@ -954,7 +640,7 @@ static int vmx_handle_io_instruction_exit(struct vcpu_hw_context *context)
 			val &= 0xff;
 		else if (size == 2)
 			val &= 0xffff;
-		vmx_port_write(context, port, size, val);
+		x86_guest_port_write(context, port, size, val);
 	}
 
 	vmx_skip_instruction(context);
@@ -1046,7 +732,7 @@ static int vmx_handle_ept_violation(struct vcpu_hw_context *context)
 	 * go through the instruction emulator; absent memory reads as
 	 * all ones and ignores writes.
 	 */
-	rc = vmx_emulate_mmio(context, gpa);
+	rc = x86_emulate_mmio(context, gpa);
 	if (rc != VMM_OK)
 		X86_DEBUG_LOG(vtx_intercept, LVL_ERR,
 			      "MMIO emulation failed at GPA 0x%"PRIPADDR
@@ -1200,10 +886,9 @@ static int vmx_handle_vmexit(struct vcpu_hw_context *context, u32 exit_reason)
 }
 
 /*
- * XSETBV: set an extended control register. Only XCR0 exists. The
+ * XSETBV: the value is checked and loaded by the shared code. The
  * hardware already checked CPL and CR4.OSXSAVE (those faults have
- * priority over the VM exit); we check the value as the SDM requires
- * and keep it as the vCPU's XCR0, loaded before every VM entry.
+ * priority over the VM exit).
  */
 static int vmx_handle_xsetbv(struct vcpu_hw_context *context)
 {
@@ -1211,25 +896,17 @@ static int vmx_handle_xsetbv(struct vcpu_hw_context *context)
 	u64 val = ((context->g_regs[GUEST_REGS_RDX] & 0xffffffffULL) << 32) |
 		  (context->g_regs[GUEST_REGS_RAX] & 0xffffffffULL);
 
-	if (!vmx_guest_xcr0_mask) {
+	switch (x86_guest_xsetbv(context, index, val)) {
+	case VMM_OK:
+		vmx_skip_instruction(context);
+		break;
+	case VMM_ENOTSUPP:
 		vmx_inject_ud(context);
-		return VMM_OK;
-	}
-
-	/*
-	 * x87 state can't be disabled, AVX needs SSE, and only offered
-	 * components may be enabled.
-	 */
-	if (index != 0 || !(val & 0x1) ||
-	    (val & ~vmx_guest_xcr0_mask) ||
-	    ((val & XSTATE_AVX) && !(val & 0x2))) {
+		break;
+	default:
 		vmx_inject_gp(context);
-		return VMM_OK;
+		break;
 	}
-
-	context->vmx_xcr0 = val;
-	xsetbv(0, val);
-	vmx_skip_instruction(context);
 
 	return VMM_OK;
 }

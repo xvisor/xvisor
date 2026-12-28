@@ -18,7 +18,7 @@
 #
 # @file objects.mk
 # @version 1.0
-# @author Himanshu Chauhan (hschauhan@nulltrace.org)
+# @author Himanshu Chauhan (himanshu@thechauhan.dev)
 # @brief list of x86 common object files.
 # */
 
@@ -32,6 +32,8 @@ cpu-common-objs-$(CONFIG_LOCAL_APIC) += cpu_apic.o
 cpu-common-objs-$(CONFIG_ACPI) += acpi.o
 cpu-common-objs-$(CONFIG_VEXT) += vm/vm.o
 cpu-common-objs-$(CONFIG_VEXT) += vm/cpu_inst_decode.o
+cpu-common-objs-$(CONFIG_VEXT) += vm/emulate.o
+cpu-common-objs-$(CONFIG_VEXT) += vm/guest_cpu.o
 cpu-common-objs-y+= vm/arch_guest_helper.o
 cpu-common-objs-$(CONFIG_VEXT_AMD_SVM)+= vm/svm/intercept.o
 cpu-common-objs-$(CONFIG_VEXT_AMD_SVM)+= vm/svm/svm.o
@@ -39,5 +41,4 @@ cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/vmcs.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/vmx.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/intercept.o
 cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/ept.o
-cpu-common-objs-$(CONFIG_VEXT_INTEL_VTX)+= vm/vtx/emulate.o
 cpu-common-objs-$(CONFIG_ENABLE_VTX_GUEST_CONFIG_AUDIT) += vm/vtx/vmcs_auditor.o

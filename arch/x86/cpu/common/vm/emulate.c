@@ -17,13 +17,17 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
  * @file emulate.c
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
- * @brief Guest memory access and MMIO instruction emulation for VMX.
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
+ * @brief Guest memory access, port I/O and MMIO instruction emulation.
  *
- * With EPT, guest RAM is mapped directly and the guest runs natively.
- * Accesses to emulated device memory (MMIO) are left unmapped in the
- * EPT so that they cause an EPT violation. The VM exit tells us the
- * guest physical address, but not what the instruction wanted to do.
+ * This is shared by Intel VMX and AMD SVM. The guest state it needs is
+ * provided by the backend (see struct x86_guest_state).
+ *
+ * With EPT/NPT, guest RAM is mapped directly and the guest runs
+ * natively. Accesses to emulated device memory (MMIO) are left unmapped
+ * in the nested page table so that they cause a nested page fault. The
+ * VM exit tells us the guest physical address, but not what the
+ * instruction wanted to do.
  * For that we fetch the instruction from the guest, decode it, perform
  * the access on the device emulator and update the guest registers.
  *
@@ -41,12 +45,10 @@
 #include <processor_flags.h>
 #include <cpu_msr.h>
 #include <cpu_vm.h>
-#include <vm/vmcs.h>
-#include <vm/vmx.h>
-#include <vm/vmx_emulate.h>
+#include <vm/emulate.h>
 #include <x86_debug_log.h>
 
-DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(vmx_emulate, X86_DEBUG_LOG_LVL_INFO);
+DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(x86_emulate, X86_DEBUG_LOG_LVL_INFO);
 
 /* Paging structure entry bits */
 #define PTE_PRESENT		(1ULL << 0)
@@ -54,30 +56,44 @@ DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(vmx_emulate, X86_DEBUG_LOG_LVL_INFO);
 /* Physical address bits 51:12 of a 64-bit (PAE/IA-32e) paging entry */
 #define PTE_ADDR_MASK		0x000ffffffffff000ULL
 
-/* Segment access rights bits in the VMCS */
-#define SEG_AR_L		(1U << 13)	/* 64-bit code segment */
-#define SEG_AR_DB		(1U << 14)	/* default operand size 32 */
-
-u64 vmx_get_gpr(struct vcpu_hw_context *context, int reg)
+static inline void get_state(struct vcpu_hw_context *context,
+			     struct x86_guest_state *st)
 {
-	if (reg == GUEST_REGS_RSP)
-		return vmr(GUEST_RSP);
+	context->get_guest_state(context, st);
+}
+
+u64 x86_get_gpr(struct vcpu_hw_context *context, int reg)
+{
+	struct x86_guest_state st;
+
+	if (reg == GUEST_REGS_RSP) {
+		get_state(context, &st);
+		return st.rsp;
+	}
 
 	return context->g_regs[reg];
 }
 
-void vmx_set_gpr(struct vcpu_hw_context *context, int reg, u64 val)
+void x86_set_gpr(struct vcpu_hw_context *context, int reg, u64 val)
 {
 	if (reg == GUEST_REGS_RSP)
-		__vmwrite(GUEST_RSP, val);
+		context->set_guest_rsp(context, val);
 	else
 		context->g_regs[reg] = val;
 }
 
-bool vmx_guest_in_long_mode(struct vcpu_hw_context *context)
+static inline bool state_in_long_mode(struct x86_guest_state *st)
 {
-	return (vmr(GUEST_IA32_EFER) & EFER_LMA) &&
-		(vmr(GUEST_CS_AR_BYTES) & SEG_AR_L);
+	return (st->efer & EFER_LMA) && st->cs_l;
+}
+
+bool x86_guest_in_long_mode(struct vcpu_hw_context *context)
+{
+	struct x86_guest_state st;
+
+	get_state(context, &st);
+
+	return state_in_long_mode(&st);
 }
 
 /* Read one paging structure entry of @size bytes from guest memory. */
@@ -94,7 +110,7 @@ static int read_guest_pte(struct vcpu_hw_context *context,
 }
 
 /**
- * vmx_gva_to_gpa - translate a guest linear address
+ * x86_gva_to_gpa - translate a guest linear address
  * @context: vCPU context
  * @gva:     guest linear address (segment base already added)
  * @gpa:     returned guest physical address
@@ -105,13 +121,14 @@ static int read_guest_pte(struct vcpu_hw_context *context,
  * only used on behalf of instructions that the processor has already
  * validated.
  */
-int vmx_gva_to_gpa(struct vcpu_hw_context *context, u64 gva,
-		   physical_addr_t *gpa)
+static int state_gva_to_gpa(struct vcpu_hw_context *context,
+			    struct x86_guest_state *st, u64 gva,
+			    physical_addr_t *gpa)
 {
-	u64 cr0 = vmr(GUEST_CR0);
-	u64 cr4 = vmr(GUEST_CR4);
-	u64 cr3 = vmr(GUEST_CR3);
-	u64 efer = vmr(GUEST_IA32_EFER);
+	u64 cr0 = st->cr0;
+	u64 cr4 = st->cr4;
+	u64 cr3 = st->cr3;
+	u64 efer = st->efer;
 	u64 table, pte;
 	int level, shift;
 
@@ -148,11 +165,8 @@ int vmx_gva_to_gpa(struct vcpu_hw_context *context, u64 gva,
 	}
 
 	if (cr4 & X86_CR4_PAE) {
-		/*
-		 * PAE paging: the four PDPTEs are cached in the VMCS
-		 * (GUEST_PDPTR0..3, two encodings apart each).
-		 */
-		pte = vmr(GUEST_PDPTR0 + 2 * ((gva >> 30) & 0x3));
+		/* PAE paging: the backend provides the four PDPTEs */
+		pte = st->pdpte[(gva >> 30) & 0x3];
 		if (!(pte & PTE_PRESENT))
 			return VMM_ENOENT;
 
@@ -203,25 +217,38 @@ int vmx_gva_to_gpa(struct vcpu_hw_context *context, u64 gva,
 	return VMM_OK;
 }
 
+int x86_gva_to_gpa(struct vcpu_hw_context *context, u64 gva,
+		   physical_addr_t *gpa)
+{
+	struct x86_guest_state st;
+
+	get_state(context, &st);
+
+	return state_gva_to_gpa(context, &st, gva, gpa);
+}
+
 /*
  * Copy between hypervisor buffer and guest linear address space. The
  * range is split at page boundaries since consecutive linear pages
  * need not be physically contiguous.
  */
-static int vmx_access_guest_linear(struct vcpu_hw_context *context, u64 gva,
-				   void *buf, u32 len, bool write)
+static int access_guest_linear(struct vcpu_hw_context *context, u64 gva,
+			       void *buf, u32 len, bool write)
 {
 	struct vmm_guest *guest = x86_vcpu_hw_context_guest(context);
+	struct x86_guest_state st;
 	physical_addr_t gpa;
 	u32 chunk, done;
 	u8 *p = buf;
+
+	get_state(context, &st);
 
 	while (len) {
 		chunk = VMM_PAGE_SIZE - (gva & (VMM_PAGE_SIZE - 1));
 		if (chunk > len)
 			chunk = len;
 
-		if (vmx_gva_to_gpa(context, gva, &gpa) != VMM_OK)
+		if (state_gva_to_gpa(context, &st, gva, &gpa) != VMM_OK)
 			return VMM_EFAIL;
 
 		if (write)
@@ -241,16 +268,16 @@ static int vmx_access_guest_linear(struct vcpu_hw_context *context, u64 gva,
 	return VMM_OK;
 }
 
-int vmx_read_guest_linear(struct vcpu_hw_context *context, u64 gva,
+int x86_read_guest_linear(struct vcpu_hw_context *context, u64 gva,
 			  void *buf, u32 len)
 {
-	return vmx_access_guest_linear(context, gva, buf, len, FALSE);
+	return access_guest_linear(context, gva, buf, len, FALSE);
 }
 
-int vmx_write_guest_linear(struct vcpu_hw_context *context, u64 gva,
+int x86_write_guest_linear(struct vcpu_hw_context *context, u64 gva,
 			   const void *buf, u32 len)
 {
-	return vmx_access_guest_linear(context, gva, (void *)buf, len, TRUE);
+	return access_guest_linear(context, gva, (void *)buf, len, TRUE);
 }
 
 /*
@@ -325,11 +352,11 @@ static u32 modrm_length(const u8 *p, u32 addr_size)
  *
  * Returns VMM_OK and fills @insn, VMM_ENOTSUPP for anything else.
  */
-static int decode_mmio_insn(struct vcpu_hw_context *context, const u8 *code,
+static int decode_mmio_insn(struct x86_guest_state *st, const u8 *code,
 			    u32 code_len, struct mmio_insn *insn)
 {
-	bool long_mode = vmx_guest_in_long_mode(context);
-	bool cs_d = !!(vmr(GUEST_CS_AR_BYTES) & SEG_AR_DB);
+	bool long_mode = state_in_long_mode(st);
+	bool cs_d = st->cs_db;
 	u32 op_size, addr_size, i = 0;
 	bool opsize_override = FALSE, addrsize_override = FALSE;
 	u8 rex = 0, opc, modrm;
@@ -451,7 +478,7 @@ static int decode_mmio_insn(struct vcpu_hw_context *context, const u8 *code,
 static void write_reg_sized(struct vcpu_hw_context *context, int reg,
 			    bool byte_high, u32 size, u64 val)
 {
-	u64 old = vmx_get_gpr(context, reg);
+	u64 old = x86_get_gpr(context, reg);
 
 	switch (size) {
 	case 1:
@@ -469,48 +496,51 @@ static void write_reg_sized(struct vcpu_hw_context *context, int reg,
 		break;
 	}
 
-	vmx_set_gpr(context, reg, val);
+	x86_set_gpr(context, reg, val);
 }
 
 /**
- * vmx_emulate_mmio - emulate the instruction that faulted on MMIO
+ * x86_emulate_mmio - emulate the instruction that faulted on MMIO
  * @context: vCPU context
- * @gpa:     guest physical address reported by the EPT violation
+ * @gpa:     guest physical address reported by the nested page fault
  *
  * Accesses that hit no device behave like an empty bus: reads return
  * all ones, writes are dropped.
  */
-int vmx_emulate_mmio(struct vcpu_hw_context *context, physical_addr_t gpa)
+int x86_emulate_mmio(struct vcpu_hw_context *context, physical_addr_t gpa)
 {
 	struct vmm_vcpu *vcpu = context->assoc_vcpu;
-	u64 rip = vmr(GUEST_RIP);
-	u64 lin = vmr(GUEST_CS_BASE) + rip;
+	struct x86_guest_state st;
 	struct mmio_insn insn;
+	u64 rip, lin;
 	u8 code[15];
 	u64 val = 0;
 	bool has_dev;
 	int rc, i;
 
-	if (!vmx_guest_in_long_mode(context))
+	get_state(context, &st);
+	rip = st.rip;
+	lin = st.cs_base + rip;
+	if (!state_in_long_mode(&st))
 		lin &= 0xffffffffULL;
 
 	/* x86 instructions are at most 15 bytes long */
 	memset(code, 0, sizeof(code));
-	if (vmx_read_guest_linear(context, lin, code, sizeof(code))) {
+	if (x86_read_guest_linear(context, lin, code, sizeof(code))) {
 		/* Instruction may end right before an unmapped page */
 		for (i = 0; i < (int)sizeof(code); i++)
-			if (vmx_read_guest_linear(context, lin + i,
+			if (x86_read_guest_linear(context, lin + i,
 						  &code[i], 1))
 				break;
 		if (!i) {
-			X86_DEBUG_LOG(vmx_emulate, LVL_ERR,
+			X86_DEBUG_LOG(x86_emulate, LVL_ERR,
 				      "Can't fetch instruction at 0x%"PRIx64"\n",
 				      lin);
 			return VMM_EFAIL;
 		}
 	}
 
-	rc = decode_mmio_insn(context, code, sizeof(code), &insn);
+	rc = decode_mmio_insn(&st, code, sizeof(code), &insn);
 	if (rc != VMM_OK) {
 		vmm_printf("%s: unsupported MMIO instruction at RIP 0x%"PRIx64
 			   " (GPA 0x%"PRIPADDR"): %02x %02x %02x %02x %02x "
@@ -550,7 +580,7 @@ int vmx_emulate_mmio(struct vcpu_hw_context *context, physical_addr_t gpa)
 		break;
 
 	case MMIO_OP_STORE_REG:
-		val = vmx_get_gpr(context, insn.reg);
+		val = x86_get_gpr(context, insn.reg);
 		if (insn.byte_high)
 			val >>= 8;
 		if (has_dev)
@@ -569,7 +599,140 @@ int vmx_emulate_mmio(struct vcpu_hw_context *context, physical_addr_t gpa)
 	}
 
 	/* Retire the instruction */
-	__vmwrite(GUEST_RIP, rip + insn.len);
+	context->set_guest_rip(context, rip + insn.len);
 
 	return VMM_OK;
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * Port I/O
+ * ---------------------------------------------------------------------
+ */
+
+/* Bochs/QEMU debug console port. SeaBIOS logs here by default. */
+#define DEBUGCON_PORT		0x402
+#define DEBUGCON_READBACK	0xe9	/* value read back from the port */
+
+/*
+ * Emit one character written to the debug console port. Characters are
+ * collected into lines so that the output isn't interleaved with the
+ * hypervisor's own messages in the middle of a line.
+ */
+static void debugcon_putc(struct vcpu_hw_context *context, char ch)
+{
+	if (ch == '\r')
+		return;
+
+	if (ch != '\n' &&
+	    context->dbgcon_len < (int)sizeof(context->dbgcon_buf) - 1) {
+		context->dbgcon_buf[context->dbgcon_len++] = ch;
+		return;
+	}
+
+	context->dbgcon_buf[context->dbgcon_len] = '\0';
+	vmm_printf("[%s/debugcon] %s\n", context->assoc_vcpu->guest->name,
+		   context->dbgcon_buf);
+	context->dbgcon_len = 0;
+	if (ch != '\n')
+		context->dbgcon_buf[context->dbgcon_len++] = ch;
+}
+
+/*
+ * Is there an emulated device behind this I/O port? The device
+ * emulation core halts the vCPU when asked to emulate an access nobody
+ * claims, which is right for platforms where that means a broken
+ * guest. A PC however probes lots of legacy ports that may or may not
+ * be populated, so we check first.
+ */
+static bool port_has_device(struct vcpu_hw_context *context, u32 port)
+{
+	return vmm_guest_find_region(context->assoc_vcpu->guest, port,
+				     VMM_REGION_VIRTUAL | VMM_REGION_IO,
+				     FALSE) != NULL;
+}
+
+u32 x86_guest_port_read(struct vcpu_hw_context *context, u32 port,
+			u32 size)
+{
+	u32 val = 0;
+
+	/*
+	 * QEMU's debugcon reads back 0xe9. Firmware (SeaBIOS) checks this
+	 * to decide whether to emit its debug log on the port.
+	 */
+	if (port == DEBUGCON_PORT && !port_has_device(context, port))
+		return DEBUGCON_READBACK;
+
+	if (!port_has_device(context, port) ||
+	    vmm_devemu_emulate_ioread(context->assoc_vcpu, port, &val, size,
+				      VMM_DEVEMU_NATIVE_ENDIAN) != VMM_OK)
+		val = 0xffffffff;
+
+	return val;
+}
+
+void x86_guest_port_write(struct vcpu_hw_context *context, u32 port,
+			  u32 size, u32 val)
+{
+	if (port_has_device(context, port)) {
+		vmm_devemu_emulate_iowrite(context->assoc_vcpu, port, &val,
+					   size, VMM_DEVEMU_NATIVE_ENDIAN);
+		return;
+	}
+
+	if (port == DEBUGCON_PORT)
+		debugcon_putc(context, (char)val);
+	/* POST codes and writes to absent devices are dropped */
+}
+
+int x86_guest_string_io(struct vcpu_hw_context *context, u32 port,
+			u32 size, bool in, bool rep, u64 lin, u64 addr_mask)
+{
+	struct x86_guest_state st;
+	int idx_reg = in ? GUEST_REGS_RDI : GUEST_REGS_RSI;
+	u64 count, idx, rcx;
+	bool df;
+	u32 val;
+	s64 step;
+
+	get_state(context, &st);
+	df = !!(st.rflags & X86_EFLAGS_DF);
+
+	rcx = context->g_regs[GUEST_REGS_RCX];
+	count = rep ? (rcx & addr_mask) : 1;
+	step = df ? -(s64)size : (s64)size;
+	idx = context->g_regs[idx_reg];
+
+	for (; count; count--) {
+		if (in) {
+			val = x86_guest_port_read(context, port, size);
+			if (x86_write_guest_linear(context, lin, &val, size))
+				goto fault;
+		} else {
+			val = 0;
+			if (x86_read_guest_linear(context, lin, &val, size))
+				goto fault;
+			x86_guest_port_write(context, port, size, val);
+		}
+
+		lin += step;
+		idx = (idx & ~addr_mask) | ((idx + step) & addr_mask);
+		if (rep)
+			rcx = (rcx & ~addr_mask) | ((rcx - 1) & addr_mask);
+	}
+
+	context->g_regs[idx_reg] = idx;
+	context->g_regs[GUEST_REGS_RCX] = rcx;
+
+	return VMM_OK;
+
+fault:
+	/* Memory operand not reachable; commit progress and fault */
+	context->g_regs[idx_reg] = idx;
+	context->g_regs[GUEST_REGS_RCX] = rcx;
+	vmm_printf("%s: string I/O to unmapped linear 0x%"PRIx64"\n",
+		   context->assoc_vcpu->name, lin);
+
+	return VMM_EFAIL;
 }

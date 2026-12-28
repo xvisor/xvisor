@@ -88,6 +88,24 @@ struct vcpu_intercept_table {
 	virtual_addr_t msr_table_virt;
 };
 
+/*
+ * The part of the guest CPU state that the instruction emulator needs
+ * to fetch and decode instructions and to walk the guest page tables.
+ */
+struct x86_guest_state {
+	u64 rip;
+	u64 rsp;
+	u64 rflags;
+	u64 cr0;
+	u64 cr3;
+	u64 cr4;
+	u64 efer;
+	u64 cs_base;
+	bool cs_l;		/* CS is a 64-bit code segment */
+	bool cs_db;		/* CS default operand size is 32 */
+	u64 pdpte[4];		/* PDPTEs used in legacy PAE paging */
+};
+
 struct vcpu_hw_context {
 	u32 instruction_error; /* !!NOTE!!: This has to be first variable */
 	u32 sign; /* 8-byte align */
@@ -120,6 +138,21 @@ struct vcpu_hw_context {
 
 	struct vcpu_intercept_table icept_table;
 
+	/* Line buffer for guest writes to the debug console port (0x402) */
+	char dbgcon_buf[128];
+	int dbgcon_len;
+	/* Guest XCR0 (XSAVE feature enable mask), loaded before VM entry */
+	u64 g_xcr0;
+
+	/*
+	 * Guest state access for the vendor neutral instruction emulator
+	 * (vm/emulate.c). Filled in by the VMX/SVM backend.
+	 */
+	void (*get_guest_state)(struct vcpu_hw_context *context,
+				struct x86_guest_state *state);
+	void (*set_guest_rip)(struct vcpu_hw_context *context, u64 rip);
+	void (*set_guest_rsp)(struct vcpu_hw_context *context, u64 rsp);
+
 	/* Intel VMX only */
 
 	/*
@@ -146,11 +179,6 @@ struct vcpu_hw_context {
 	struct vmx_msr_entry	*msr_area;
 	physical_addr_t		msr_area_pa;
 
-	/* Line buffer for guest writes to the debug console port (0x402) */
-	char dbgcon_buf[128];
-	int dbgcon_len;
-	/* Guest XCR0 (XSAVE feature enable mask), loaded before VM entry */
-	u64 vmx_xcr0;
 
 	unsigned int		host_msr_count;
 	struct vmx_msr_entry	*host_msr_area;

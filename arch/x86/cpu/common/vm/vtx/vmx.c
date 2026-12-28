@@ -31,6 +31,7 @@
 #include <vmm_percpu.h>
 #include <control_reg_access.h>
 #include <vm/vmcs.h>
+#include <vm/emulate.h>
 #include <vm/vmx.h>
 #include <vm/vmx_intercept.h>
 #include <vm/vmcs_auditor.h>
@@ -52,45 +53,6 @@ u64 vmx_cr4_fixed1;
 
 DEFINE_PER_CPU(physical_addr_t, vmxon_region_pa);
 DEFINE_PER_CPU(virtual_addr_t, vmxon_region);
-
-/* XSAVE state components we offer to guests */
-#define XSTATE_X87		(1ULL << 0)
-#define XSTATE_SSE		(1ULL << 1)
-#define XSTATE_AVX		(1ULL << 2)
-#define CPUID1_ECX_XSAVE	(1U << 26)
-
-u64 vmx_guest_xcr0_mask;
-
-/*
- * Turn on XSAVE in the host (CR4.OSXSAVE) so that XCR0 can be switched
- * to the guest's value. The hypervisor itself is built without FPU/SIMD
- * code and never uses the extended state, so it does not care what
- * XCR0 holds while it runs.
- */
-static void vmx_enable_xsave(void)
-{
-	u32 a, b, c, d;
-
-	cpuid_count(1, 0, &a, &b, &c, &d);
-	if (!(c & CPUID1_ECX_XSAVE))
-		return;
-
-	write_cr4(read_cr4() | X86_CR4_OSXSAVE);
-
-	/* Supported state components; only offer the ones we know */
-	cpuid_count(0xd, 0, &a, &b, &c, &d);
-	vmx_guest_xcr0_mask = a & (XSTATE_X87 | XSTATE_SSE | XSTATE_AVX);
-}
-
-/*
- * Load the vCPU's XCR0. XCR0 is not part of the VMCS guest state, and
- * the guest may write it (via an XSETBV exit) to whatever it needs.
- */
-static inline void vmx_load_guest_xcr0(struct vcpu_hw_context *context)
-{
-	if (vmx_guest_xcr0_mask && xgetbv(0) != context->vmx_xcr0)
-		xsetbv(0, context->vmx_xcr0);
-}
 
 /* VMM Setup */
 /* Intel IA-32 Manual 3B 27.5 p. 221 */
@@ -225,7 +187,7 @@ static int enable_vmx (struct cpuinfo_x86 *cpuinfo)
 	this_cpu(vmxon_region) = (virtual_addr_t)vmx_on_region;
 	this_cpu(vmxon_region_pa) = vmx_on_region_pa;
 
-	vmx_enable_xsave();
+	x86_guest_xsave_init();
 
 	return VMM_OK;
 
@@ -538,7 +500,7 @@ static void vmx_vcpu_run(struct vcpu_hw_context *context)
 	 * the VM exit.
 	 */
 	arch_cpu_irq_disable();
-	vmx_load_guest_xcr0(context);
+	x86_guest_load_xcr0(context);
 	vmx_inject_pending_interrupt(context);
 
 	if (likely(context->vmcs_state & VMCS_STATE_LAUNCHED)) {
@@ -549,6 +511,45 @@ static void vmx_vcpu_run(struct vcpu_hw_context *context)
 	}
 
 	BUG_ON(rc != VMM_OK);
+}
+
+/*
+ * Guest state for the shared instruction emulator (vm/emulate.c). Only
+ * called from VM exit handlers, with this vCPU's VMCS current.
+ */
+#define VMX_SEG_AR_L		(1U << 13)	/* 64-bit code segment */
+#define VMX_SEG_AR_DB		(1U << 14)	/* default operand size 32 */
+
+static void vmx_get_guest_state(struct vcpu_hw_context *context,
+				struct x86_guest_state *st)
+{
+	u64 cs_ar = vmr(GUEST_CS_AR_BYTES);
+	int i;
+
+	st->rip = vmr(GUEST_RIP);
+	st->rsp = vmr(GUEST_RSP);
+	st->rflags = vmr(GUEST_RFLAGS);
+	st->cr0 = vmr(GUEST_CR0);
+	st->cr3 = vmr(GUEST_CR3);
+	st->cr4 = vmr(GUEST_CR4);
+	st->efer = vmr(GUEST_IA32_EFER);
+	st->cs_base = vmr(GUEST_CS_BASE);
+	st->cs_l = !!(cs_ar & VMX_SEG_AR_L);
+	st->cs_db = !!(cs_ar & VMX_SEG_AR_DB);
+
+	/* The processor caches the PAE PDPTEs in the VMCS */
+	for (i = 0; i < 4; i++)
+		st->pdpte[i] = vmr(GUEST_PDPTR0 + 2 * i);
+}
+
+static void vmx_set_guest_rip(struct vcpu_hw_context *context, u64 rip)
+{
+	__vmwrite(GUEST_RIP, rip);
+}
+
+static void vmx_set_guest_rsp(struct vcpu_hw_context *context, u64 rsp)
+{
+	__vmwrite(GUEST_RSP, rsp);
 }
 
 int intel_setup_vm_control(struct vcpu_hw_context *context)
@@ -597,6 +598,9 @@ int intel_setup_vm_control(struct vcpu_hw_context *context)
 
 	context->vcpu_run = vmx_vcpu_run;
 	context->vcpu_exit = vmx_vcpu_exit;
+	context->get_guest_state = vmx_get_guest_state;
+	context->set_guest_rip = vmx_set_guest_rip;
+	context->set_guest_rsp = vmx_set_guest_rsp;
 
 #ifdef CONFIG_ENABLE_VTX_GUEST_CONFIG_AUDIT
 	audit_vmcs(0, vmcs_revision_id, this_cpu(vmxon_region_pa));
