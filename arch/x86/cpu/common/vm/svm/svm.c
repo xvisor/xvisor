@@ -16,12 +16,18 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
- * @file amd_svm.c
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
- * @brief AMD SVM setup.
+ * @file svm.c
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
+ * @brief AMD SVM setup and guest entry.
+ *
+ * The guest runs unmodified PC firmware from the reset vector, like on
+ * Intel VMX: nested paging (NPT) maps guest RAM, every port and most
+ * MSRs are intercepted, and interrupts are fetched from the emulated
+ * interrupt controller right before each VMRUN.
  */
 
 #include <vmm_host_aspace.h>
+#include <vmm_guest_aspace.h>
 #include <processor_flags.h>
 #include <libs/bitops.h>
 #include <libs/stringlib.h>
@@ -29,435 +35,544 @@
 #include <vmm_stdio.h>
 #include <vmm_manager.h>
 #include <cpu_features.h>
+#include <cpu_msr.h>
 #include <cpu_vm.h>
 #include <cpu_interrupts.h>
+#include <arch_cpu_irq.h>
 #include <vm/svm.h>
 #include <vm/svm_intercept.h>
-#include <emu/i8259.h>
+#include <vm/emulate.h>
 #include <arch_guest_helper.h>
 #include <x86_debug_log.h>
 
 DEFINE_X86_DEBUG_LOG_SUBSYS_LEVEL(svm, X86_DEBUG_LOG_LVL_INFO);
 
-enum svm_init_mode {
-	SVM_MODE_REAL,
-	SVM_MODE_PROTECTED_NOPAGE,
-	SVM_MODE_PROCTECTED_PAGED,
-	SVM_MODE_LONG
-};
-
+/* CPUID 8000_000Ah EDX: SVM features */
 #define SVM_FEATURE_NPT			(1 <<  0)
-#define SVM_FEATURE_LBRV		(1 <<  1)
-#define SVM_FEATURE_SVML		(1 <<  2)
 #define SVM_FEATURE_NRIP		(1 <<  3)
-#define SVM_FEATURE_PAUSE_FILTER	(1 << 10)
 
-#define NESTED_EXIT_HOST		0   /* Exit handled on host level */
-#define NESTED_EXIT_DONE		1   /* Exit caused nested vmexit  */
-#define NESTED_EXIT_CONTINUE		2   /* Further checks needed  */
+/* VM_CR MSR: SVM disabled by firmware */
+#define MSR_VM_CR			0xc0010114
+#define VM_CR_SVMDIS			(1ULL << 4)
 
-#define NR_SAVE_AREA_PAGES		1
-#define NR_IOPM_AREA_PAGES		3
+/* Processor supports the next RIP field of the VMCB */
+bool svm_has_nrips;
 
-/* AMD64 manual Vol. 2, p. 441 */
-/* Host save area */
+/*
+ * Host state areas (UP host). VMRUN saves part of the host state in
+ * the host save area (VM_HSAVE_PA MSR). The rest (FS, GS, TR and LDTR
+ * hidden state, KernelGSbase, the SYSCALL and SYSENTER MSRs) is shared
+ * with the guest through VMLOAD/VMSAVE; we keep the host copy in a
+ * second page.
+ */
 static virtual_addr_t host_save_area;
+static virtual_addr_t host_vmsave_area;
+static physical_addr_t host_vmsave_pa;
 
-extern void handle_vcpuexit(struct vcpu_hw_context *context);
+extern void svm_vcpu_exit(struct vcpu_hw_context *context);
 
-static virtual_addr_t alloc_host_save_area(void)
+static virtual_addr_t alloc_zeroed_page(physical_addr_t *pa)
 {
-	/* FIXME: Make it write back */
-	virtual_addr_t hsa  = vmm_host_alloc_pages(NR_SAVE_AREA_PAGES,
-                                               VMM_MEMORY_FLAGS_NORMAL);
+	virtual_addr_t va = vmm_host_alloc_pages(1, VMM_MEMORY_FLAGS_NORMAL);
 
-	if (!hsa)
+	if (!va)
 		return 0;
 
-	memset((void *)hsa, 0, VMM_PAGE_SIZE);
+	memset((void *)va, 0, VMM_PAGE_SIZE);
 
-	return hsa;
+	if (pa && vmm_host_va2pa(va, pa) != VMM_OK) {
+		vmm_host_free_pages(va, 1);
+		return 0;
+	}
+
+	return va;
 }
 
-static struct vmcb *alloc_vmcb(void)
+/*
+ * ---------------------------------------------------------------------
+ * MSR permission map
+ * ---------------------------------------------------------------------
+ *
+ * Two bits per MSR (read, write) in three 2KB blocks for the MSR ranges
+ * 0000_0000h, C000_0000h and C001_0000h (8K MSRs each).
+ */
+static void svm_msr_passthrough(struct vcpu_hw_context *context, u32 msr)
 {
-	struct vmcb *vmcb;
+	u8 *map = (u8 *)context->icept_table.msr_table_virt;
+	u32 base, bit;
 
-	vmcb  = (struct vmcb *)vmm_host_alloc_pages(NR_SAVE_AREA_PAGES,
-						    VMM_MEMORY_FLAGS_NORMAL);
-	if (!vmcb) return NULL;
+	if (msr < 0x2000)
+		base = 0;
+	else if (msr >= 0xc0000000 && msr < 0xc0002000)
+		base = 0x800;
+	else if (msr >= 0xc0010000 && msr < 0xc0012000)
+		base = 0x1000;
+	else
+		return;
 
-	memset(vmcb, 0, sizeof (struct vmcb));
-
-	return vmcb;
+	bit = (msr & 0x1fff) * 2;
+	map[base + bit / 8] &= ~(0x3 << (bit % 8));
 }
 
-static void set_control_params (struct vcpu_hw_context *context)
+static void svm_setup_msrpm(struct vcpu_hw_context *context)
+{
+	/* Intercept everything ... */
+	memset((void *)context->icept_table.msr_table_virt, 0xff,
+	       MSR_INTCPT_TBL_SZ);
+
+	/*
+	 * ... except the MSRs that VMLOAD/VMSAVE switch between host and
+	 * guest. Their guest values live in the VMCB.
+	 */
+	svm_msr_passthrough(context, MSR_FS_BASE);
+	svm_msr_passthrough(context, MSR_GS_BASE);
+	svm_msr_passthrough(context, MSR_SHADOW_GS_BASE);
+	svm_msr_passthrough(context, MSR_STAR);
+	svm_msr_passthrough(context, MSR_LSTAR);
+	svm_msr_passthrough(context, MSR_CSTAR);
+	svm_msr_passthrough(context, MSR_SYSCALL_MASK);
+	svm_msr_passthrough(context, MSR_IA32_SYSENTER_CS);
+	svm_msr_passthrough(context, MSR_IA32_SYSENTER_ESP);
+	svm_msr_passthrough(context, MSR_IA32_SYSENTER_EIP);
+
+	context->vmcb->msrpm_base_pa = context->icept_table.msr_table_phys;
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * VMCB setup
+ * ---------------------------------------------------------------------
+ */
+static int svm_set_control_params(struct vcpu_hw_context *context)
 {
 	struct vmcb *vmcb = context->vmcb;
+	physical_addr_t ncr3;
+	int rc;
 
-	/* Enable/disable nested paging (See AMD64 manual Vol. 2, p. 409) */
-	vmcb->np_enable = 0;
-	vmcb->tlb_control = 1; /* Flush all TLBs global/local/asid wide */
+	/* Nested paging, starting with an empty table */
+	rc = npt_init(context, &ncr3);
+	if (rc != VMM_OK)
+		return rc;
+
+	vmcb->np_enable = 1;
+	vmcb->n_cr3 = ncr3;
+	vmcb->guest_asid = context->assoc_vcpu->id + 1; /* 0 is the host */
+	vmcb->tlb_control = 1;	/* flush on the first VMRUN */
 	vmcb->tsc_offset = 0;
-	vmcb->guest_asid = 1;
 
-	/* enable EFLAGS.IF virtualization */
+	/*
+	 * Virtual interrupt masking: the guest's RFLAGS.IF only masks
+	 * virtual interrupts. Physical interrupts always cause a VM exit
+	 * (INTR intercept) and are taken by the host.
+	 */
 	vmcb->vintr.fields.intr_masking = 1;
 
-	vmcb->cr_intercepts |= (INTRCPT_WRITE_CR3  | INTRCPT_READ_CR3 |
-				INTRCPT_WRITE_CR0  | INTRCPT_READ_CR0 |
-				INTRCPT_WRITE_CR2  | INTRCPT_READ_CR2 |
-				INTRCPT_WRITE_CR1  | INTRCPT_READ_CR1 |
-				INTRCPT_WRITE_CR4  | INTRCPT_READ_CR4);
+	/*
+	 * The guest owns its control registers, segments, page tables and
+	 * exceptions. We intercept what touches real hardware, what the
+	 * hypervisor needs to see (interrupt window, HLT), and the SVM
+	 * instructions which work in the guest because EFER.SVME has to
+	 * stay set while it runs. VMRUN intercept is architecturally
+	 * required.
+	 */
+	vmcb->cr_intercepts = 0;
+	vmcb->dr_intercepts = 0;
+	vmcb->exception_intercepts = 0;
+	vmcb->general1_intercepts = (INTRCPT_INTR	|
+				     INTRCPT_NMI	|
+				     INTRCPT_VINTR	|
+				     INTRCPT_CPUID	|
+				     INTRCPT_INVD	|
+				     INTRCPT_HLT	|
+				     INTRCPT_INVLPGA	|
+				     INTRCPT_IOIO_PROT	|
+				     INTRCPT_MSR_PROT	|
+				     INTRCPT_SHUTDOWN);
+	vmcb->general2_intercepts = (INTRCPT_VMRUN	|
+				     INTRCPT_VMMCALL	|
+				     INTRCPT_VMLOAD	|
+				     INTRCPT_VMSAVE	|
+				     INTRCPT_STDI	|
+				     INTRCPT_CLGI	|
+				     INTRCPT_SKINIT	|
+				     INTRCPT_MONITOR	|
+				     INTRCPT_MWAIT	|
+				     INTRCPT_MWAIT_IFARM |
+				     INTRCPT_XSETBV);
 
-	/* Intercept the VMRUN and VMMCALL instructions */
-	vmcb->general2_intercepts = (INTRCPT_VMRUN | INTRCPT_VMMCALL);
+	/* Every port: there is no real hardware for the guest to touch */
+	memset((void *)context->icept_table.io_table_virt, 0xff,
+	       IO_INTCPT_TBL_SZ);
+	vmcb->iopm_base_pa = context->icept_table.io_table_phys;
 
-	vmcb->general1_intercepts |= (INTRCPT_INTR       |
-				      INTRCPT_VINTR	 |
-				      INTRCPT_CR0_WR     |
-				      INTRCPT_CPUID      |
-				      INTRCPT_IOIO_PROT  |
-				      INTRCPT_MSR_PROT   |
-				      INTRCPT_TASKSWITCH |
-				      INTRCPT_SHUTDOWN   |
-				      INTRCPT_INVLPG     |
-				      INTRCPT_INVLPGA    |
-				      INTRCPT_HLT);
+	svm_setup_msrpm(context);
 
-	vmcb->exception_intercepts |= (INTRCPT_EXC_DIV_ERR   |
-				       INTRCPT_EXC_DB        |
-				       INTRCPT_EXC_NMI       |
-				       INTRCPT_EXC_BP        |
-				       INTRCPT_EXC_OV        |
-				       INTRCPT_EXC_BOUNDS    |
-				       INTRCPT_EXC_INV_OPC   |
-				       INTRCPT_EXC_NDEV      |
-				       INTRCPT_EXC_DFAULT    |
-				       INTRCPT_EXC_CP_OVRRUN |
-				       INTRCPT_EXC_INV_TSS   |
-				       INTRCPT_EXC_SEG_NP    |
-				       INTRCPT_EXC_NO_STK_SEG|
-				       INTRCPT_EXC_GPF       |
-				       INTRCPT_EXC_PF);
-
-	vmcb->exception_intercepts = 0xffffffffUL;
+	return VMM_OK;
 }
 
-static void set_vm_to_powerup_state(struct vcpu_hw_context *context)
+/* Segment attributes in VMCB format (descriptor bits 8-15 and 20-23) */
+#define SVM_SEG_CODE16		0x009b	/* P, S, code, exec/read, accessed */
+#define SVM_SEG_DATA16		0x0093	/* P, S, data, read/write, accessed */
+#define SVM_SEG_LDT		0x0082	/* P, LDT */
+#define SVM_SEG_TSS32_BUSY	0x008b	/* P, busy 32-bit TSS */
+
+static void svm_reset_seg(struct seg_selector *seg, u16 sel, u64 base,
+			  u16 attrs)
 {
-	physical_addr_t gcr3_pa;
+	seg->sel = sel;
+	seg->base = base;
+	seg->limit = 0xffff;
+	seg->attrs.bytes = attrs;
+}
+
+/*
+ * Put the vCPU in the state a processor has after RESET.
+ *
+ * The first instruction is fetched from CS.base + RIP = 0xFFFFFFF0.
+ * The guest address space maps the BIOS image both just below 1MiB
+ * and as an alias just below 4GiB, exactly like a real chipset.
+ */
+void svm_set_vm_to_powerup_state(struct vcpu_hw_context *context)
+{
+	struct vmcb *vmcb = context->vmcb;
+	u32 a, b, c, d;
+
+	/* CR0 = 0x60000010: CD, NW and ET set; protection and paging off */
+	vmcb->cr0 = X86_CR0_ET | X86_CR0_CD | X86_CR0_NW;
+	vmcb->cr2 = 0;
+	vmcb->cr3 = 0;
+	vmcb->cr4 = 0;
+	/* SVME must be set while the guest runs; the guest never sees it */
+	vmcb->efer = EFER_SVME;
+	vmcb->dr6 = 0xffff0ff0;
+	vmcb->dr7 = 0x400;
+	vmcb->rflags = 0x2;	/* bit 1 is reserved and always 1 */
+	vmcb->rip = 0xfff0;
+	vmcb->rsp = 0;
+	vmcb->rax = 0;
+	vmcb->cpl = 0;
+	vmcb->g_pat = MSR_IA32_CR_PAT_RESET;
+
+	/* CS base 0xFFFF0000 until the first far jump reloads it */
+	svm_reset_seg(&vmcb->cs, 0xf000, 0xffff0000ULL, SVM_SEG_CODE16);
+	svm_reset_seg(&vmcb->ds, 0, 0, SVM_SEG_DATA16);
+	svm_reset_seg(&vmcb->es, 0, 0, SVM_SEG_DATA16);
+	svm_reset_seg(&vmcb->fs, 0, 0, SVM_SEG_DATA16);
+	svm_reset_seg(&vmcb->gs, 0, 0, SVM_SEG_DATA16);
+	svm_reset_seg(&vmcb->ss, 0, 0, SVM_SEG_DATA16);
+	svm_reset_seg(&vmcb->ldtr, 0, 0, SVM_SEG_LDT);
+	svm_reset_seg(&vmcb->tr, 0, 0, SVM_SEG_TSS32_BUSY);
+	svm_reset_seg(&vmcb->gdtr, 0, 0, 0);
+	svm_reset_seg(&vmcb->idtr, 0, 0, 0);
+
+	/* SYSCALL/SYSENTER MSRs, loaded into the CPU by VMLOAD */
+	vmcb->star = vmcb->lstar = vmcb->cstar = vmcb->sfmask = 0;
+	vmcb->kerngsbase = 0;
+	vmcb->sysenter_cs = vmcb->sysenter_esp = vmcb->sysenter_eip = 0;
+
+	vmcb->interrupt_shadow = 0;
+	vmcb->eventinj.bytes = 0;
+	vmcb->vintr.fields.irq = 0;
+
+	/*
+	 * EDX holds the processor signature after reset. Firmware uses it
+	 * to identify the CPU family/model/stepping.
+	 */
+	memset(context->g_regs, 0, sizeof(context->g_regs));
+	cpuid(1, &a, &b, &c, &d);
+	context->g_regs[GUEST_REGS_RDX] = a;
+
+	context->g_xcr0 = XSTATE_X87;	/* reset value: x87 state only */
+	context->g_cr0 = vmcb->cr0;
+	context->g_cr1 = context->g_cr2 = context->g_cr3 = 0;
+	context->g_cr4 = 0;
+	context->g_cr8 = 0;
+	context->g_efer = 0;
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * Guest state for the shared instruction emulator
+ * ---------------------------------------------------------------------
+ */
+static void svm_get_guest_state(struct vcpu_hw_context *context,
+				struct x86_guest_state *st)
+{
 	struct vmcb *vmcb = context->vmcb;
 
-	context->g_cr0 = (X86_CR0_ET | X86_CR0_CD | X86_CR0_NW);
-	context->g_cr1 = context->g_cr2 = context->g_cr3 = 0;
+	st->rip = vmcb->rip;
+	st->rsp = vmcb->rsp;
+	st->rflags = vmcb->rflags;
+	st->cr0 = vmcb->cr0;
+	st->cr3 = vmcb->cr3;
+	st->cr4 = vmcb->cr4;
+	st->efer = vmcb->efer;
+	st->cs_base = vmcb->cs.base;
+	st->cs_l = vmcb->cs.attrs.fields.l;
+	st->cs_db = vmcb->cs.attrs.fields.db;
 
 	/*
-	 * NOTE: X86_CR0_PG with disabled PE is a new mode in SVM. Its
-	 * called Paged Real Mode. It helps virtualization of the
-	 * Real mode boot. AMD PACIFICA SPEC Section 2.15.
+	 * Unlike Intel, AMD processors don't keep the PAE PDPTEs in the
+	 * guest state: they are read from guest memory as needed.
 	 */
-	vmcb->cr0 = (X86_CR0_ET | X86_CR0_CD | X86_CR0_NW | X86_CR0_PG);
-	vmcb->cr2 = 0;
-	vmcb->cr4 = 0;
-	vmcb->rflags = 0x2;
-	vmcb->efer = EFER_SVME;
-
-	if (vmm_host_va2pa((virtual_addr_t)context->shadow32_pgt, &gcr3_pa) != VMM_OK)
-		vmm_panic("ERROR: Couldn't convert guest shadow table virtual address to physical!\n");
-
-	/* Since this VCPU is in power-up stage, two-fold 32-bit page table apply to it */
-	vmcb->cr3 = gcr3_pa;
-
-	/*
-	 * Make the CS.RIP point to 0xFFFF0. The reset vector. The Bios seems
-	 * to be linked in a fashion that the reset vectors lies at0x3fff0.
-	 * The guest physical address will be 0xFFFF0 when the first page fault
-	 * happens in paged real mode. Hence, the the bios is loaded at 0xc0c0000
-	 * so that 0xc0c0000 + 0x3fff0 becomes 0xc0ffff0 => The host physical
-	 * for reset vector. Everything else then just falls in place.
-	 */
-	vmcb->rip = 0xFFF0;
-	vmcb->cs.sel = 0xF000;
-	vmcb->cs.base = 0xF0000;
-	vmcb->cs.limit = 0xFFFF;
-
-	vmcb->ds.sel = 0;
-	vmcb->ds.limit = 0xFFFF;
-	vmcb->es.sel = 0;
-	vmcb->es.limit = 0xFFFF;
-	vmcb->fs.sel = 0;
-	vmcb->fs.limit = 0xFFFF;
-	vmcb->gs.sel = 0;
-	vmcb->gs.limit = 0xFFFF;
-	vmcb->ss.sel = 0;
-	vmcb->ss.limit = 0xFFFF;
-
-	vmcb->gdtr.base = 0;
-	vmcb->gdtr.limit = 0xFFFF;
-	vmcb->idtr.base = 0;
-	vmcb->idtr.limit = 0xFFFF;
-
-	vmcb->ldtr.sel = 0;
-	vmcb->ldtr.base = 0;
-	vmcb->ldtr.limit = 0xFFFF;
-
-	vmcb->tr.sel = 0;
-	vmcb->tr.base = 0;
-	vmcb->tr.limit = 0xffff;
-	vmcb->tr.attrs.bytes = (1 << 15) | (11 << 8);
+	memset(st->pdpte, 0, sizeof(st->pdpte));
+	if ((st->cr0 & X86_CR0_PG) && (st->cr4 & X86_CR4_PAE) &&
+	    !(st->efer & EFER_LMA))
+		vmm_guest_memory_read(context->assoc_vcpu->guest,
+				      st->cr3 & 0xffffffe0ULL, st->pdpte,
+				      sizeof(st->pdpte), TRUE);
 }
 
-static __unused void set_vm_to_mbr_start_state(struct vmcb* vmcb, enum svm_init_mode mode)
+static void svm_set_guest_rip(struct vcpu_hw_context *context, u64 rip)
 {
-	/*
-	 * Prepare to load GRUB for the second time. Basically copy
-	 * the state when GRUB is first started. Note: some other
-	 * states will be set in svm_asm.S, at load_guest_states:
-	 * ebx, ecx, edx, esi, edi, ebp.
-	 */
-	vmcb->rax = 0;
-
-	vmcb->rip = 0x7c00;
-
-	vmcb->cs.attrs.bytes = 0x019B;
-	vmcb->cs.limit = 0xFFFF;
-	vmcb->cs.base = 0;
-	vmcb->cs.sel = 0;
-
-	vmcb->ds.sel=0x0040;
-	vmcb->fs.sel=0xE717;
-	vmcb->gs.sel=0xF000;
-
-	int i;
-	struct seg_selector *segregs [] = {&vmcb->ss, &vmcb->ds, &vmcb->es, &vmcb->fs, &vmcb->gs, NULL};
-	for (i = 0; segregs [i] != NULL; i++) {
-		struct seg_selector * x = segregs [i];
-		x->attrs.bytes = 0x93;
-		x->base = 0;
-		x->limit = 0xFFFF;
-	}
-
-	vmcb->rsp=0x000003E2;
-
-	vmcb->ss.attrs.bytes = 0x193;
-	vmcb->ds.base = 00000400;
-	vmcb->fs.base = 0xE7170;
-	vmcb->gs.base = 0xF0000;
-
-	vmcb->efer = EFER_SVME;
-
-	vmcb->cr0 = 0x0000000000000010;
-
-	vmcb->idtr.limit = 0x3FF;
-	vmcb->idtr.base = 0;
-
-	vmcb->gdtr.limit = 0x20;
-	vmcb->gdtr.base = 0x06E127;
-
-	vmcb->rflags = 0x2206;
-
-	vmcb->cpl = 0;
-
-	/*
-	 * Each page table entry use 3 flags: PAT PCD PWT to specify index of the
-	 * corresponding PAT entry, which then specify the type of memory access for that page
-		PA0 = 110	- Writeback
-		PA1 = 100	- Writethrough
-		PA2 = 111	- UC-
-		PA3 = 000	- Unchachable
-		PA4 = 110	- Writeback
-		PA5 = 100	- Writethrough
-		PA6 = 111	- UC-
-		PA7 = 000	- Unchachable
-	 This is also the default PAT */
-	vmcb->g_pat = 0x7040600070406ULL;
-
-	switch(mode) {
-	case SVM_MODE_REAL:
-		/* Legacy real mode */
-		vmcb->cr0 = X86_CR0_ET;
-		vmcb->cr4 = 0;
-		break;
-
-	case SVM_MODE_PROTECTED_NOPAGE:
-		/* Legacy protected mode, paging disabled */
-		vmcb->cr0 = X86_CR0_PE | X86_CR0_ET;
-		vmcb->cr3 = 0;
-		vmcb->cr4 = 0;
-		break;
-
-	case SVM_MODE_PROCTECTED_PAGED:
-		/* Legacy protected mode, paging enabled (4MB pages) */
-		vmcb->cr0 = X86_CR0_PE | X86_CR0_ET | X86_CR0_PG;
-		vmcb->cr3 = 0x07000000;
-		vmcb->cr4 = X86_CR4_PSE;
-		break;
-
-	case SVM_MODE_LONG:
-		vmcb->cr0 = X86_CR0_PE | X86_CR0_MP | X86_CR0_ET | X86_CR0_NE | X86_CR0_PG;
-		vmcb->cr4 = X86_CR4_PAE;
-		vmcb->cr3 = 0x07000000;
-		vmcb->efer |= (EFER_LME | EFER_LMA);
-		break;
-	}
+	context->vmcb->rip = rip;
 }
 
-static void svm_run(struct vcpu_hw_context *context)
+static void svm_set_guest_rsp(struct vcpu_hw_context *context, u64 rsp)
 {
+	context->vmcb->rsp = rsp;
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * Guest entry
+ * ---------------------------------------------------------------------
+ */
+
+/**
+ * svm_inject_pending_interrupt - deliver the guest INTR line
+ *
+ * Called with host interrupts disabled right before VMRUN. If the
+ * interrupt controller asserts INTR and the guest can take an interrupt
+ * (RFLAGS.IF=1 and no STI/MOV-SS shadow), the interrupt is acknowledged
+ * (INTA cycle) and its vector injected. Otherwise a virtual interrupt
+ * is requested (V_IRQ): the processor exits on the VINTR intercept as
+ * soon as the guest can take it, and we try again.
+ *
+ * Only one event can be injected per VMRUN. If one is already queued
+ * (an exception or a re-injected event) the interrupt waits for the
+ * window as well.
+ */
+static void svm_inject_pending_interrupt(struct vcpu_hw_context *context)
+{
+	struct vmm_guest *guest = context->assoc_vcpu->guest;
+	struct vmcb *vmcb = context->vmcb;
+	bool want_window = FALSE;
+	int vector;
+
+	if (arch_guest_intr_pending(guest)) {
+		if (vmcb->eventinj.fields.v) {
+			want_window = TRUE;
+		} else if ((vmcb->rflags & X86_EFLAGS_IF) &&
+			   !(vmcb->interrupt_shadow & 0x1)) {
+			vector = arch_guest_intr_ack(guest);
+			if (vector >= 0) {
+				vmcb->eventinj.bytes = 0;
+				vmcb->eventinj.fields.vector = vector & 0xff;
+				vmcb->eventinj.fields.type = EVENT_TYPE_INTR;
+				vmcb->eventinj.fields.v = 1;
+			}
+			/* More interrupts may be lined up behind it */
+			want_window = arch_guest_intr_pending(guest);
+		} else {
+			want_window = TRUE;
+		}
+	}
+
+	/*
+	 * The VINTR intercept is always on, so the guest never takes the
+	 * virtual interrupt itself: it only tells us the window is open.
+	 */
+	vmcb->vintr.fields.irq = want_window ? 1 : 0;
+	vmcb->vintr.fields.ign_tpr = 1;
+	vmcb->vintr.fields.vector = 0;
+}
+
+static void svm_vcpu_run(struct vcpu_hw_context *context)
+{
+	struct vmcb *vmcb = context->vmcb;
+	physical_addr_t host_pa = host_vmsave_pa;
+
+	/*
+	 * Interrupts stay disabled from the injection decision until
+	 * VMRUN. A host interrupt arriving in between stays pending and
+	 * causes an immediate #VMEXIT, so no event is lost or injected
+	 * late.
+	 */
+	arch_cpu_irq_disable();
+	x86_guest_load_xcr0(context);
+	svm_inject_pending_interrupt(context);
+
+	vmcb->rax = context->g_regs[GUEST_REGS_RAX];
+
+	/*
+	 * With GIF clear nothing (not even NMI/SMI) can get between the
+	 * host VMSAVE and VMLOAD, while FS/GS/TR hold guest values.
+	 *
+	 * With virtual interrupt masking, the host RFLAGS.IF saved by
+	 * VMRUN decides whether physical interrupts exit the guest, so
+	 * enter with IF set. GIF=0 still holds them off until VMRUN.
+	 */
 	clgi();
-	asm volatile ("push %%rbp \n\t"
-		      "mov %c[rbx](%[context]), %%rbx \n\t"
-		      "mov %c[rcx](%[context]), %%rcx \n\t"
-		      "mov %c[rdx](%[context]), %%rdx \n\t"
-		      "mov %c[rsi](%[context]), %%rsi \n\t"
-		      "mov %c[rdi](%[context]), %%rdi \n\t"
-		      "mov %c[rbp](%[context]), %%rbp \n\t"
-		      "mov %c[r8](%[context]),  %%r8  \n\t"
-		      "mov %c[r9](%[context]),  %%r9  \n\t"
-		      "mov %c[r10](%[context]), %%r10 \n\t"
-		      "mov %c[r11](%[context]), %%r11 \n\t"
-		      "mov %c[r12](%[context]), %%r12 \n\t"
-		      "mov %c[r13](%[context]), %%r13 \n\t"
-		      "mov %c[r14](%[context]), %%r14 \n\t"
-		      "mov %c[r15](%[context]), %%r15 \n\t"
+	arch_cpu_irq_enable();
 
-		      /* Enter guest mode */
-		      "push %%rax \n\t"
-		      "mov %c[vmcb](%[context]), %%rax \n\t"
-		      "vmload\n\t"
-		      "vmrun\n\t"
-		      "vmsave\n\t"
-		      "pop %%rax \n\t"
+	asm volatile("push %%rbp\n\t"
+		     "push %%rax\n\t"			/* context */
+		     "push %%rdi\n\t"			/* host VMSAVE area */
 
-		      /* Save guest registers, load host registers */
-		      "mov %%rbx, %c[rbx](%[context]) \n\t"
-		      "mov %%rcx, %c[rcx](%[context]) \n\t"
-		      "mov %%rdx, %c[rdx](%[context]) \n\t"
-		      "mov %%rsi, %c[rsi](%[context]) \n\t"
-		      "mov %%rdi, %c[rdi](%[context]) \n\t"
-		      "mov %%rbp, %c[rbp](%[context]) \n\t"
-		      "mov %%r8,  %c[r8](%[context])  \n\t"
-		      "mov %%r9,  %c[r9](%[context])  \n\t"
-		      "mov %%r10, %c[r10](%[context]) \n\t"
-		      "mov %%r11, %c[r11](%[context]) \n\t"
-		      "mov %%r12, %c[r12](%[context]) \n\t"
-		      "mov %%r13, %c[r13](%[context]) \n\t"
-		      "mov %%r14, %c[r14](%[context]) \n\t"
-		      "mov %%r15, %c[r15](%[context]) \n\t"
-		      "pop %%rbp\n\t"
-		      :
-		      : [context]"a"(context),
-		      [vmcb]"i"(offsetof(struct vcpu_hw_context, vmcb_pa)),
-		      [rbx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RBX])),
-		      [rcx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RCX])),
-		      [rdx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RDX])),
-		      [rsi]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RSI])),
-		      [rdi]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RDI])),
-		      [rbp]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RBP])),
-		      [r8]"i"(offsetof(struct vcpu_hw_context,  g_regs[GUEST_REGS_R8])),
-		      [r9]"i"(offsetof(struct vcpu_hw_context,  g_regs[GUEST_REGS_R9])),
-		      [r10]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R10])),
-		      [r11]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R11])),
-		      [r12]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R12])),
-		      [r13]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R13])),
-		      [r14]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R14])),
-		      [r15]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R15]))
-		      : "cc", "memory"
-			, "rbx", "rcx", "rdx", "rsi", "rdi"
-			, "r8", "r9", "r10", "r11" , "r12", "r13", "r14", "r15"
-		      );
+		     /* Host part of the state VMRUN doesn't save */
+		     "mov (%%rsp), %%rax\n\t"
+		     "vmsave %%rax\n\t"
+		     "mov 8(%%rsp), %%rax\n\t"
 
-	/* TR is not reloaded back the cpu after VM exit. */
-	reload_host_tss();
+		     /* Load guest registers (RAX/RSP/RIP are in the VMCB) */
+		     "mov %c[rbx](%%rax), %%rbx\n\t"
+		     "mov %c[rcx](%%rax), %%rcx\n\t"
+		     "mov %c[rdx](%%rax), %%rdx\n\t"
+		     "mov %c[rsi](%%rax), %%rsi\n\t"
+		     "mov %c[rdi](%%rax), %%rdi\n\t"
+		     "mov %c[rbp](%%rax), %%rbp\n\t"
+		     "mov %c[r8](%%rax),  %%r8\n\t"
+		     "mov %c[r9](%%rax),  %%r9\n\t"
+		     "mov %c[r10](%%rax), %%r10\n\t"
+		     "mov %c[r11](%%rax), %%r11\n\t"
+		     "mov %c[r12](%%rax), %%r12\n\t"
+		     "mov %c[r13](%%rax), %%r13\n\t"
+		     "mov %c[r14](%%rax), %%r14\n\t"
+		     "mov %c[r15](%%rax), %%r15\n\t"
 
-	context->g_regs[GUEST_REGS_RAX] = context->vmcb->rax;
+		     /* Enter the guest */
+		     "mov %c[vmcb](%%rax), %%rax\n\t"
+		     "vmload %%rax\n\t"
+		     "vmrun %%rax\n\t"
+		     "vmsave %%rax\n\t"
 
-	/* invalidate the previously injected event */
-	if (context->vmcb->eventinj.fields.v)
-		context->vmcb->eventinj.fields.v = 0;
+		     /* Back from #VMEXIT: restore the host FS/GS/TR/... */
+		     "mov (%%rsp), %%rax\n\t"
+		     "vmload %%rax\n\t"
 
+		     /* Save guest registers */
+		     "mov 8(%%rsp), %%rax\n\t"
+		     "mov %%rbx, %c[rbx](%%rax)\n\t"
+		     "mov %%rcx, %c[rcx](%%rax)\n\t"
+		     "mov %%rdx, %c[rdx](%%rax)\n\t"
+		     "mov %%rsi, %c[rsi](%%rax)\n\t"
+		     "mov %%rdi, %c[rdi](%%rax)\n\t"
+		     "mov %%rbp, %c[rbp](%%rax)\n\t"
+		     "mov %%r8,  %c[r8](%%rax)\n\t"
+		     "mov %%r9,  %c[r9](%%rax)\n\t"
+		     "mov %%r10, %c[r10](%%rax)\n\t"
+		     "mov %%r11, %c[r11](%%rax)\n\t"
+		     "mov %%r12, %c[r12](%%rax)\n\t"
+		     "mov %%r13, %c[r13](%%rax)\n\t"
+		     "mov %%r14, %c[r14](%%rax)\n\t"
+		     "mov %%r15, %c[r15](%%rax)\n\t"
+
+		     "add $8, %%rsp\n\t"
+		     "pop %%rax\n\t"
+		     "pop %%rbp\n\t"
+		     : "+a"(context), "+D"(host_pa)
+		     :
+		       [vmcb]"i"(offsetof(struct vcpu_hw_context, vmcb_pa)),
+		       [rbx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RBX])),
+		       [rcx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RCX])),
+		       [rdx]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RDX])),
+		       [rsi]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RSI])),
+		       [rdi]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RDI])),
+		       [rbp]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_RBP])),
+		       [r8]"i"(offsetof(struct vcpu_hw_context,  g_regs[GUEST_REGS_R8])),
+		       [r9]"i"(offsetof(struct vcpu_hw_context,  g_regs[GUEST_REGS_R9])),
+		       [r10]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R10])),
+		       [r11]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R11])),
+		       [r12]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R12])),
+		       [r13]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R13])),
+		       [r14]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R14])),
+		       [r15]"i"(offsetof(struct vcpu_hw_context, g_regs[GUEST_REGS_R15]))
+		     : "cc", "memory", "rbx", "rcx", "rdx", "rsi",
+		       "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15");
+
+	/* Pending host interrupts stay held until both IF and GIF are set */
+	arch_cpu_irq_disable();
 	stgi();
+
+	context->g_regs[GUEST_REGS_RAX] = vmcb->rax;
+
+	/* The TLB flush (if any) was done by this VMRUN */
+	vmcb->tlb_control = 0;
+
+	/* The pending host interrupt (if any) is taken here */
+	arch_cpu_irq_enable();
 
 	arch_guest_handle_vm_exit(context);
 }
 
-static int enable_svme(void)
-{
-	u64 msr_val;
-
-	msr_val = cpu_read_msr(MSR_EFER);
-	msr_val |= EFER_SVME;
-	cpu_write_msr(MSR_EFER, msr_val);
-
-	return VMM_OK;
-}
-
-static int enable_svm (struct cpuinfo_x86 *c)
-{
-	u64 phys_hsa;
-
-	if (!c->hw_virt_available) {
-		X86_DEBUG_LOG(svm, LVL_ERR, "ERROR: Hardware virtualization is not support but Xvisor needs it.\n");
-		return VMM_EFAIL;
-	}
-
-	if (!c->hw_nested_paging)
-		X86_DEBUG_LOG(svm, LVL_INFO, "Nested pagetables are not supported.\n"
-		       "Enabling software walking of page tables.\n");
-
-	/*
-	 * Before SVM instructions can be used, EFER.SVME must be set.
-	 */
-	enable_svme();
-
-	X86_DEBUG_LOG(svm, LVL_VERBOSE, "Allocating host save area.\n");
-
-	/* Initialize the Host Save Area */
-	host_save_area = alloc_host_save_area();
-	if (vmm_host_va2pa(host_save_area, (physical_addr_t *)&phys_hsa) != VMM_OK) {
-		X86_DEBUG_LOG(svm, LVL_ERR, "Host va2pa for host save area failed.\n");
-		return VMM_EFAIL;
-	}
-
-	X86_DEBUG_LOG(svm, LVL_VERBOSE, "Write HSAVE PA.\n");
-	cpu_write_msr(MSR_K8_VM_HSAVE_PA, phys_hsa);
-
-	X86_DEBUG_LOG(svm, LVL_VERBOSE, "All fine.\n");
-	return VMM_OK;
-}
-
 int amd_setup_vm_control(struct vcpu_hw_context *context)
 {
-	/* Allocate a new page inside host memory for storing VMCB. */
-	context->vmcb = alloc_vmcb();
+	int rc;
 
-	if (vmm_host_va2pa((virtual_addr_t)context->vmcb, &context->vmcb_pa) != VMM_OK)
-		vmm_panic("Critical conversion of VMCB VA=>PA failed!\n");
+	context->vmcb = (struct vmcb *)alloc_zeroed_page(&context->vmcb_pa);
+	if (!context->vmcb) {
+		X86_DEBUG_LOG(svm, LVL_ERR, "Failed to allocate VMCB\n");
+		return VMM_ENOMEM;
+	}
 
+	rc = svm_set_control_params(context);
+	if (rc != VMM_OK) {
+		vmm_host_free_pages((virtual_addr_t)context->vmcb, 1);
+		context->vmcb = NULL;
+		return rc;
+	}
 
-	/* Set control params for this VM */
-	set_control_params(context);
+	svm_set_vm_to_powerup_state(context);
 
-	if (context->icept_table.io_table_phys)
-		context->vmcb->iopm_base_pa = context->icept_table.io_table_phys;
+	context->vcpu_run = svm_vcpu_run;
+	context->vcpu_exit = svm_vcpu_exit;
+	context->get_guest_state = svm_get_guest_state;
+	context->set_guest_rip = svm_set_guest_rip;
+	context->set_guest_rsp = svm_set_guest_rsp;
 
-	X86_DEBUG_LOG(svm, LVL_INFO, "IOPM Base physical address: 0x%lx\n", context->vmcb->iopm_base_pa);
+	return VMM_OK;
+}
 
-	/*
-	 * FIXME: VM: What state to load should come from VMCB.
-	 * Ideally, if a bios image is provided the vm should
-	 * be turned on with powerup state. Otherwise, it can
-	 * be configured to run the MBR code.
-	 */
-	set_vm_to_powerup_state(context);
+static int enable_svm(struct cpuinfo_x86 *c)
+{
+	physical_addr_t hsave_pa;
+	u32 a, b, ecx, edx;
 
-	context->vcpu_run = svm_run;
-	context->vcpu_exit = handle_vcpuexit;
+	if (!c->hw_virt_available) {
+		X86_DEBUG_LOG(svm, LVL_ERR, "SVM is not available.\n");
+		return VMM_EFAIL;
+	}
 
-	/* Monitor the coreboot's debug port output */
-	enable_ioport_intercept(context, 0x80);
+	if (cpu_read_msr(MSR_VM_CR) & VM_CR_SVMDIS) {
+		X86_DEBUG_LOG(svm, LVL_ERR, "SVM is disabled by firmware.\n");
+		return VMM_EFAIL;
+	}
+
+	cpuid(AMD_CPUID_EXTENDED_SVM_IDENTIFIER, &a, &b, &ecx, &edx);
+	if (!(edx & SVM_FEATURE_NPT)) {
+		X86_DEBUG_LOG(svm, LVL_ERR,
+			      "Nested paging is required but not available.\n");
+		return VMM_EFAIL;
+	}
+	svm_has_nrips = !!(edx & SVM_FEATURE_NRIP);
+
+	/* Before SVM instructions can be used, EFER.SVME must be set */
+	cpu_write_msr(MSR_EFER, cpu_read_msr(MSR_EFER) | EFER_SVME);
+
+	host_save_area = alloc_zeroed_page(&hsave_pa);
+	host_vmsave_area = alloc_zeroed_page(&host_vmsave_pa);
+	if (!host_save_area || !host_vmsave_area) {
+		X86_DEBUG_LOG(svm, LVL_ERR, "Failed to allocate host save areas.\n");
+		return VMM_ENOMEM;
+	}
+
+	cpu_write_msr(MSR_K8_VM_HSAVE_PA, hsave_pa);
+
+	x86_guest_xsave_init();
+
+	vmm_printf("SVM: nested paging, %u ASIDs%s\n", b,
+		   svm_has_nrips ? ", next RIP save" : "");
 
 	return VMM_OK;
 }
@@ -465,12 +580,10 @@ int amd_setup_vm_control(struct vcpu_hw_context *context)
 int amd_init(struct cpuinfo_x86 *cpuinfo)
 {
 	/* FIXME: SMP: This should be done by all CPUs? */
-	if (enable_svm (cpuinfo) != VMM_OK) {
+	if (enable_svm(cpuinfo) != VMM_OK) {
 		X86_DEBUG_LOG(svm, LVL_ERR, "ERROR: Failed to enable virtual machine.\n");
 		return VMM_EFAIL;
 	}
-
-	X86_DEBUG_LOG(svm, LVL_VERBOSE, "AMD SVM enable success!\n");
 
 	return VMM_OK;
 }

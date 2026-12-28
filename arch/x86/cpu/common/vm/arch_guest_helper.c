@@ -17,7 +17,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
  * @file arch_guest_helper.c
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
  * @brief Guest management functions.
  */
 
@@ -214,18 +214,14 @@ void arch_set_guest_master_pic(struct vmm_guest *guest, struct i8259_state *pic)
  * @pending: returns true while the INTR output is asserted
  * @ack:     interrupt acknowledge cycle, returns vector (or < 0)
  *
- * Returns VMM_OK if the vCPU fetches interrupts through these callbacks
- * (Intel VMX), or VMM_ENOTSUPP if the controller has to push interrupts
- * to the vCPU itself (AMD SVM still works that way).
+ * Both the VMX and the SVM backend fetch interrupts through these
+ * callbacks right before entering the guest, so this always succeeds.
  */
 int arch_guest_set_intr_ctrl(struct vmm_guest *guest, void *opaque,
 			     bool (*pending)(void *opaque),
 			     int (*ack)(void *opaque))
 {
 	struct x86_guest_priv *priv = x86_guest_priv(guest);
-
-	if (cpu_info.vendor != x86_VENDOR_INTEL)
-		return VMM_ENOTSUPP;
 
 	priv->intr_ctrl.opaque = opaque;
 	priv->intr_ctrl.ack = ack;

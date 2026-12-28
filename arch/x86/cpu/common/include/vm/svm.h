@@ -17,7 +17,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
  * @file amd_svm.h
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
  * @brief Header file for SVM's definition.
  */
 
@@ -43,6 +43,18 @@ static inline void stgi(void)
 
 extern int amd_setup_vm_control(struct vcpu_hw_context *context);
 extern int amd_init(struct cpuinfo_x86 *cpuinfo);
+
+/* Processor saves the next RIP in the VMCB on instruction intercepts */
+extern bool svm_has_nrips;
+
+/* Put the vCPU in its RESET state */
+extern void svm_set_vm_to_powerup_state(struct vcpu_hw_context *context);
+
+/* Nested page table (npt.c) */
+extern int npt_init(struct vcpu_hw_context *context, physical_addr_t *ncr3);
+extern int npt_create_map(struct vcpu_hw_context *context,
+			  physical_addr_t gpa, physical_addr_t hpa,
+			  physical_size_t size);
 
 #endif
 
