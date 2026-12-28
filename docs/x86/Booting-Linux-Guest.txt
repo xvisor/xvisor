@@ -1,13 +1,14 @@
-		Booting a Linux guest on Xvisor x86_64 (Intel VT-x)
-		===================================================
+	     Booting a Linux guest on Xvisor x86_64 (Intel VT-x, AMD SVM)
+	     ============================================================
 
 This document describes how to boot an unmodified PC software stack in an
 Xvisor guest:
 
 	SeaBIOS  ->  Limine (from a virtio disk)  ->  Linux  ->  initramfs
 
-Everything runs on QEMU/KVM with nested VT-x, so no spare machine is
-needed. The guest is a plain uniprocessor PC described by
+Everything runs on QEMU, so no spare machine is needed: on Intel hosts
+with KVM and nested VT-x, on any host with QEMU's emulated AMD SVM (see
+"Running on AMD SVM"). The guest is a plain uniprocessor PC described by
 tests/x86/pc-guest.dts.
 
 Sections A-F build the smallest such stack, with a one-program
@@ -22,8 +23,8 @@ A. Requirements
    - An Intel host with VT-x, EPT and unrestricted guest support, and
      nested virtualization enabled in KVM:
 	# cat /sys/module/kvm_intel/parameters/nested	(must be Y or 1)
-     AMD SVM is not covered here; its backend does not have these
-     changes yet.
+     or, for AMD SVM, any host where QEMU runs (see "Running on AMD
+     SVM" below). On AMD hardware, SVM with nested paging is required.
    - QEMU (qemu-system-x86_64), dtc, mtools, sfdisk, mkfs.fat.
    - Limine (the "limine" tool and limine-bios.sys). Tested with Limine
      12; older releases spell "module_path" in limine.conf differently.
@@ -184,6 +185,21 @@ A successful boot looks like this (trimmed):
 
 Under nested virtualization the whole sequence takes about a minute.
 
+Running on AMD SVM: QEMU's TCG emulates SVM with nested paging, so the
+SVM backend can be run on any machine, Intel or AMD, without KVM (e.g.
+on a FreeBSD host, where bhyve can't nest). Replace the first line with
+
+	# qemu-system-x86_64 -accel tcg \
+		-cpu max,vendor=AuthenticAMD,+svm,+npt -m 1024M \
+
+"-cpu max" gives the guest AVX/AVX2 as well: binaries built for
+x86-64-v3 (the default on some distributions) die with an invalid opcode
+on the plain qemu64 model. TCG doesn't emulate the next RIP field of
+the VMCB; the backend then works out instruction lengths itself. Even
+fully emulated,
+the test initramfs is reached in about 15 seconds, Alpine boots to a
+login prompt in about 35 seconds and Debian in about 100.
+
 
 G. Debugging
 ------------
@@ -233,6 +249,8 @@ I. Limitations
      jiffies as clocksource.
    - Extended FPU state is not switched between vCPUs; one vCPU per
      physical CPU only.
+   - The AMD SVM backend has only been run on QEMU's emulated SVM, not
+     on real AMD hardware yet.
 
 
 J. Booting a Linux distribution
