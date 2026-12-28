@@ -17,7 +17,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  *
  * @file cpu_features.h
- * @author Himanshu Chauhan (hschauhan@nulltrace.org)
+ * @author Himanshu Chauhan (himanshu@thechauhan.dev)
  * @brief CPU specific features gathering information.
  */
 
@@ -289,10 +289,9 @@ enum cpuid_requests {
 	CPUID_EXTENDED_L2_CACHE_TLB_IDENTIFIER,
 
 	CPUID_EXTENDED_RESVD_7,
-	CPUID_EXTENDED_ADDR_BITS,
-	AMD_CPUID_EXTENDED_ADDR_NR_PROC,
+	CPUID_EXTENDED_ADDR_BITS,	/* 0x80000008 (+ core count on AMD) */
 	CPUID_EXTENDED_RESVD_9,
-	AMD_CPUID_EXTENDED_SVM_IDENTIFIER,
+	AMD_CPUID_EXTENDED_SVM_IDENTIFIER, /* 0x8000000A */
 
 	CPUID_EXTENDED_FUNC_LIMIT
 };
