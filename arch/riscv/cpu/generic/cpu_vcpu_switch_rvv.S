@@ -68,6 +68,7 @@ __cpu_vcpu_rvv_save:
 
     csrr t3, vlenb
     slli t2, t3, 3
+    csrw vstart, zero
     vs8r.v  v0, (t1)
     add t1, t1, t2
     vs8r.v  v8, (t1)
@@ -104,7 +105,7 @@ __cpu_vcpu_rvv_restore:
 
     addi t1, t1, SZREG
     REG_L t2, (t1)
-    csrw vstart, t2
+    mv t4, t2
 
     addi t1, t1, SZREG
     REG_L t2, (t1)
@@ -119,6 +120,7 @@ __cpu_vcpu_rvv_restore:
     addi t1, t1, SZREG
     REG_L t1, (t1)
 
+    csrw vstart, zero
     csrr t3, vlenb
     slli t2, t3, 3
     vl8r.v  v0, (t1)
@@ -128,6 +130,7 @@ __cpu_vcpu_rvv_restore:
     vl8r.v  v16, (t1)
     add t1, t1, t2
     vl8r.v  v24, (t1)
+    csrw vstart, t4
 
 	csrw CSR_SSTATUS, t6
     ret
